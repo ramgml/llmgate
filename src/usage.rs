@@ -1,2 +1,531 @@
 //! Usage extraction from upstream responses (JSON and SSE).
 //! OWNER: core worker.
+
+use serde_json::Value;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Mode {
+    #[default]
+    Unknown,
+    Json,
+    Sse,
+}
+
+/// Incremental parser for upstream token usage and completion state.
+///
+/// Feed raw response bytes via [`UsageParser::feed`] and call
+/// [`UsageParser::finish`] when the upstream body ends (or is dropped).
+/// Missing usage fields stay `None` (unknown) and are never turned into 0.
+#[derive(Debug, Default)]
+pub struct UsageParser {
+    mode: Mode,
+    /// JSON body accumulator, also used as a small prefix buffer before the
+    /// format is detected.
+    raw: Vec<u8>,
+    /// Pending SSE bytes without a complete line yet.
+    sse_buf: Vec<u8>,
+    event_name: Option<String>,
+    data_lines: Vec<String>,
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    cache_read_tokens: Option<u64>,
+    complete: bool,
+    incomplete_terminal: bool,
+    saw_error: bool,
+    error_message: Option<String>,
+    finished: bool,
+    json_ok: bool,
+}
+
+impl UsageParser {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feed raw bytes as received from upstream. Chunks may split anywhere,
+    /// including inside a line or a multi-byte UTF-8 sequence.
+    pub fn feed(&mut self, chunk: &[u8]) {
+        if chunk.is_empty() || self.finished {
+            return;
+        }
+        match self.mode {
+            Mode::Json => self.raw.extend_from_slice(chunk),
+            Mode::Sse => self.feed_sse(chunk),
+            Mode::Unknown => {
+                self.raw.extend_from_slice(chunk);
+                let first = self.raw.iter().copied().find(|b| !b.is_ascii_whitespace());
+                if let Some(b) = first {
+                    if b == b'{' || b == b'[' {
+                        self.mode = Mode::Json;
+                    } else {
+                        self.mode = Mode::Sse;
+                        let pending = std::mem::take(&mut self.raw);
+                        self.feed_sse(&pending);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Flush any buffered partial line/body and finalize completion state.
+    /// Idempotent.
+    pub fn finish(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        match self.mode {
+            Mode::Unknown => {
+                if self.raw.iter().any(|b| !b.is_ascii_whitespace()) {
+                    self.mode = Mode::Json;
+                    self.finish_json();
+                } else {
+                    // Empty response body (e.g. 204/error with no body).
+                    self.complete = !self.saw_error;
+                }
+            }
+            Mode::Json => self.finish_json(),
+            Mode::Sse => {
+                if !self.sse_buf.is_empty() {
+                    let mut line = std::mem::take(&mut self.sse_buf);
+                    if line.last() == Some(&b'\r') {
+                        line.pop();
+                    }
+                    self.process_sse_line(&line);
+                }
+                self.dispatch_event();
+                // For SSE, `complete` is only set by a terminal marker
+                // ([DONE], message_stop, response.completed).
+            }
+        }
+    }
+
+    pub fn input_tokens(&self) -> Option<u64> {
+        self.input_tokens
+    }
+
+    pub fn output_tokens(&self) -> Option<u64> {
+        self.output_tokens
+    }
+
+    pub fn cache_read_tokens(&self) -> Option<u64> {
+        self.cache_read_tokens
+    }
+
+    /// True when a terminal completion marker was seen and no stream error or
+    /// explicit incomplete terminal occurred.
+    pub fn is_complete(&self) -> bool {
+        self.complete && !self.saw_error && !self.incomplete_terminal
+    }
+
+    pub fn has_error(&self) -> bool {
+        self.saw_error
+    }
+
+    pub fn error_message(&self) -> Option<&str> {
+        self.error_message.as_deref()
+    }
+
+    pub fn is_incomplete(&self) -> bool {
+        self.incomplete_terminal
+    }
+
+    fn finish_json(&mut self) {
+        if self.raw.is_empty() {
+            self.json_ok = true;
+        } else {
+            match serde_json::from_slice::<Value>(&self.raw) {
+                Ok(value) => {
+                    self.json_ok = true;
+                    if let Some(usage) = value.get("usage") {
+                        self.apply_usage_object(usage);
+                    } else if let Some(usage) = value.pointer("/response/usage") {
+                        self.apply_usage_object(usage);
+                    }
+                    let is_error_type = value.get("type").and_then(Value::as_str) == Some("error");
+                    let has_error = value.get("error").is_some_and(|err| !err.is_null());
+                    if is_error_type || has_error {
+                        self.saw_error = true;
+                        if self.error_message.is_none() {
+                            self.error_message = extract_error_message(&value);
+                        }
+                    }
+                }
+                Err(_) => {
+                    self.json_ok = false;
+                }
+            }
+        }
+        self.complete = self.json_ok && !self.saw_error;
+    }
+
+    fn feed_sse(&mut self, chunk: &[u8]) {
+        self.sse_buf.extend_from_slice(chunk);
+        let mut start = 0usize;
+        while let Some(pos) = self.sse_buf[start..].iter().position(|&b| b == b'\n') {
+            let end = start + pos;
+            let mut line = self.sse_buf[start..end].to_vec();
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            start = end + 1;
+            self.process_sse_line(&line);
+        }
+        if start > 0 {
+            self.sse_buf.drain(..start);
+        }
+    }
+
+    fn process_sse_line(&mut self, line: &[u8]) {
+        if line.is_empty() {
+            self.dispatch_event();
+            return;
+        }
+        if line[0] == b':' {
+            // SSE comment.
+            return;
+        }
+        let text = String::from_utf8_lossy(line);
+        if let Some(rest) = text.strip_prefix("event:") {
+            let value = rest.strip_prefix(' ').unwrap_or(rest).trim();
+            if !value.is_empty() {
+                self.event_name = Some(value.to_string());
+            }
+            return;
+        }
+        if let Some(rest) = text.strip_prefix("data:") {
+            let value = rest.strip_prefix(' ').unwrap_or(rest);
+            self.data_lines.push(value.to_string());
+        }
+        // `id:`, `retry:`, and unknown fields are ignored.
+    }
+
+    fn dispatch_event(&mut self) {
+        let event = self.event_name.take();
+        if self.data_lines.is_empty() {
+            return;
+        }
+        let data = self.data_lines.join("\n");
+        self.data_lines.clear();
+        let data = data.trim();
+        if data.is_empty() {
+            return;
+        }
+        self.handle_sse_data(event.as_deref(), data);
+    }
+
+    fn handle_sse_data(&mut self, event: Option<&str>, data: &str) {
+        if data == "[DONE]" {
+            self.complete = true;
+            return;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(data) else {
+            return;
+        };
+
+        let event_lower = event.map(|e| e.to_ascii_lowercase());
+        let type_lower = value
+            .get("type")
+            .and_then(Value::as_str)
+            .map(|t| t.to_ascii_lowercase());
+        let kind = type_lower.as_deref().or(event_lower.as_deref());
+
+        let top_error = value.get("error").is_some_and(|err| !err.is_null());
+        if kind == Some("error") || kind == Some("response.failed") || top_error {
+            self.saw_error = true;
+            if self.error_message.is_none() {
+                self.error_message = extract_error_message(&value);
+            }
+        }
+
+        match kind {
+            Some("message_start") => {
+                let usage = value
+                    .get("message")
+                    .and_then(|m| m.get("usage"))
+                    .or_else(|| value.get("usage"));
+                if let Some(usage) = usage {
+                    self.apply_anthropic_start_usage(usage);
+                }
+            }
+            Some("message_delta") => {
+                let usage = value
+                    .get("message")
+                    .and_then(|m| m.get("usage"))
+                    .or_else(|| value.get("usage"));
+                if let Some(usage) = usage {
+                    self.apply_anthropic_delta_usage(usage);
+                }
+            }
+            Some("message_stop") => {
+                self.complete = true;
+            }
+            Some("response.completed") => {
+                self.complete = true;
+                if let Some(usage) = value
+                    .pointer("/response/usage")
+                    .or_else(|| value.get("usage"))
+                {
+                    self.apply_usage_object(usage);
+                }
+            }
+            Some("response.incomplete") => {
+                self.incomplete_terminal = true;
+                if let Some(usage) = value
+                    .pointer("/response/usage")
+                    .or_else(|| value.get("usage"))
+                {
+                    self.apply_usage_object(usage);
+                }
+            }
+            _ => {
+                if let Some(usage) = value.get("usage") {
+                    self.apply_usage_object(usage);
+                } else if let Some(usage) = value.pointer("/response/usage") {
+                    self.apply_usage_object(usage);
+                }
+            }
+        }
+    }
+
+    /// Anthropic `message_start`: input tokens and cache_read_input_tokens.
+    /// Output tokens are intentionally taken from `message_delta` only.
+    fn apply_anthropic_start_usage(&mut self, usage: &Value) {
+        if let Some(n) = usage.get("input_tokens").and_then(Value::as_u64) {
+            self.input_tokens = Some(n);
+        }
+        if let Some(n) = usage.get("cache_read_input_tokens").and_then(Value::as_u64) {
+            self.cache_read_tokens = Some(n);
+        }
+    }
+
+    /// Anthropic `message_delta`: final output tokens (and updated
+    /// input/cache fields if the provider includes them).
+    fn apply_anthropic_delta_usage(&mut self, usage: &Value) {
+        if let Some(n) = usage.get("output_tokens").and_then(Value::as_u64) {
+            self.output_tokens = Some(n);
+        }
+        if let Some(n) = usage.get("input_tokens").and_then(Value::as_u64) {
+            self.input_tokens = Some(n);
+        }
+        if let Some(n) = usage.get("cache_read_input_tokens").and_then(Value::as_u64) {
+            self.cache_read_tokens = Some(n);
+        }
+    }
+
+    fn apply_usage_object(&mut self, usage: &Value) {
+        if !usage.is_object() {
+            return;
+        }
+        if let Some(n) = usage
+            .get("prompt_tokens")
+            .or_else(|| usage.get("input_tokens"))
+            .and_then(Value::as_u64)
+        {
+            self.input_tokens = Some(n);
+        }
+        if let Some(n) = usage
+            .get("completion_tokens")
+            .or_else(|| usage.get("output_tokens"))
+            .and_then(Value::as_u64)
+        {
+            self.output_tokens = Some(n);
+        }
+        let cache = usage
+            .pointer("/prompt_tokens_details/cached_tokens")
+            .or_else(|| usage.pointer("/input_tokens_details/cached_tokens"))
+            .or_else(|| usage.get("cache_read_input_tokens"))
+            .or_else(|| usage.get("cache_read_tokens"))
+            .and_then(Value::as_u64);
+        if let Some(n) = cache {
+            self.cache_read_tokens = Some(n);
+        }
+    }
+}
+
+fn extract_error_message(value: &Value) -> Option<String> {
+    if let Some(err) = value.get("error") {
+        if let Some(s) = err.as_str() {
+            return Some(s.to_string());
+        }
+        if let Some(s) = err.get("message").and_then(Value::as_str) {
+            return Some(s.to_string());
+        }
+        if let Some(s) = err.get("type").and_then(Value::as_str) {
+            return Some(s.to_string());
+        }
+    }
+    value
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_openai_chat_json_usage() {
+        let body = br#"{"id":"x","usage":{"prompt_tokens":12,"completion_tokens":7,"prompt_tokens_details":{"cached_tokens":3}}}"#;
+        let mut p = UsageParser::new();
+        for chunk in body.chunks(5) {
+            p.feed(chunk);
+        }
+        p.finish();
+        assert_eq!(p.input_tokens(), Some(12));
+        assert_eq!(p.output_tokens(), Some(7));
+        assert_eq!(p.cache_read_tokens(), Some(3));
+        assert!(p.is_complete());
+        assert!(!p.has_error());
+    }
+
+    #[test]
+    fn parses_chat_input_output_aliases() {
+        let mut p = UsageParser::new();
+        p.feed(br#"{"usage":{"input_tokens":4,"output_tokens":9}}"#);
+        p.finish();
+        assert_eq!(p.input_tokens(), Some(4));
+        assert_eq!(p.output_tokens(), Some(9));
+        assert_eq!(p.cache_read_tokens(), None);
+    }
+
+    #[test]
+    fn missing_usage_is_none_not_zero() {
+        let mut p = UsageParser::new();
+        p.feed(br#"{"id":"x","choices":[]}"#);
+        p.finish();
+        assert_eq!(p.input_tokens(), None);
+        assert_eq!(p.output_tokens(), None);
+        assert_eq!(p.cache_read_tokens(), None);
+        assert!(p.is_complete());
+    }
+
+    #[test]
+    fn parses_openai_sse_split_anywhere_with_comments() {
+        let sse = concat!(
+            ": keep-alive\n\n",
+            "data: {\"id\":\"1\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
+            "data: {\"id\":\"1\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"prompt_tokens_details\":{\"cached_tokens\":2}}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let mut p = UsageParser::new();
+        for byte in sse.as_bytes().chunks(3) {
+            p.feed(byte);
+        }
+        p.finish();
+        assert_eq!(p.input_tokens(), Some(10));
+        assert_eq!(p.output_tokens(), Some(5));
+        assert_eq!(p.cache_read_tokens(), Some(2));
+        assert!(p.is_complete());
+    }
+
+    #[test]
+    fn handles_multiline_data_and_crlf() {
+        // JSON split across two data: lines (joined with newline).
+        let sse = "event: message_completed\r\ndata: {\"type\":\"message_stop\",\r\ndata: \"extra\":1}\r\n\r\n";
+        let mut p = UsageParser::new();
+        p.feed(sse.as_bytes());
+        p.finish();
+        assert!(p.is_complete());
+    }
+
+    #[test]
+    fn parses_anthropic_stream_events() {
+        let sse = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":20,\"cache_read_input_tokens\":5,\"output_tokens\":1}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":30}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        let mut p = UsageParser::new();
+        for chunk in sse.as_bytes().chunks(7) {
+            p.feed(chunk);
+        }
+        p.finish();
+        assert_eq!(p.input_tokens(), Some(20));
+        assert_eq!(p.output_tokens(), Some(30));
+        assert_eq!(p.cache_read_tokens(), Some(5));
+        assert!(p.is_complete());
+    }
+
+    #[test]
+    fn parses_anthropic_json_usage() {
+        let body = br#"{"type":"message","usage":{"input_tokens":11,"output_tokens":22,"cache_read_input_tokens":3}}"#;
+        let mut p = UsageParser::new();
+        p.feed(body);
+        p.finish();
+        assert_eq!(p.input_tokens(), Some(11));
+        assert_eq!(p.output_tokens(), Some(22));
+        assert_eq!(p.cache_read_tokens(), Some(3));
+        assert!(p.is_complete());
+    }
+
+    #[test]
+    fn parses_responses_sse_usage() {
+        let sse = concat!(
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":8,\"output_tokens\":6,\"input_tokens_details\":{\"cached_tokens\":1}}}}\n\n",
+        );
+        let mut p = UsageParser::new();
+        for chunk in sse.as_bytes().chunks(11) {
+            p.feed(chunk);
+        }
+        p.finish();
+        assert_eq!(p.input_tokens(), Some(8));
+        assert_eq!(p.output_tokens(), Some(6));
+        assert_eq!(p.cache_read_tokens(), Some(1));
+        assert!(p.is_complete());
+    }
+
+    #[test]
+    fn parses_responses_json_usage() {
+        let body = br#"{"object":"response","usage":{"input_tokens":2,"output_tokens":3,"input_tokens_details":{"cached_tokens":1}}}"#;
+        let mut p = UsageParser::new();
+        p.feed(body);
+        p.finish();
+        assert_eq!(p.input_tokens(), Some(2));
+        assert_eq!(p.output_tokens(), Some(3));
+        assert_eq!(p.cache_read_tokens(), Some(1));
+        assert!(p.is_complete());
+    }
+
+    #[test]
+    fn sse_without_terminal_marker_is_incomplete() {
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n";
+        let mut p = UsageParser::new();
+        p.feed(sse.as_bytes());
+        p.finish();
+        assert!(!p.is_complete());
+        assert!(!p.has_error());
+        assert_eq!(p.input_tokens(), None);
+    }
+
+    #[test]
+    fn stream_error_is_not_complete() {
+        let sse = concat!(
+            "event: error\n",
+            "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}\n\n",
+        );
+        let mut p = UsageParser::new();
+        p.feed(sse.as_bytes());
+        p.finish();
+        assert!(!p.is_complete());
+        assert!(p.has_error());
+        assert_eq!(p.error_message(), Some("busy"));
+    }
+
+    #[test]
+    fn done_without_trailing_newline_works() {
+        let mut p = UsageParser::new();
+        p.feed(b"data: [DONE]");
+        p.finish();
+        assert!(p.is_complete());
+    }
+}
