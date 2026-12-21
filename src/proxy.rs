@@ -217,9 +217,19 @@ async fn handle_proxy(
 ) -> Response {
     let started_at_ms = now_ms();
     let cfg = state.config();
+    // Snapshot the HTTP client with the config so SIGHUP swaps affect only
+    // new requests, never fallback attempts of this request.
+    let client = state.http();
     let deadline = Instant::now() + Duration::from_secs(cfg.limits.max_response_secs);
 
-    // 1. Size check (Content-Length early, then capped body read).
+    // 1. Authenticate before buffering the body (401 is not recorded in usage).
+    let token = match auth::authenticate(&cfg, &headers) {
+        Ok(token) => token,
+        Err(err) => return auth_error(err),
+    };
+
+    // 2. Size check (Content-Length early, then capped body read) for
+    // authenticated requests only.
     let max_request_bytes = cfg.limits.max_request_bytes;
     let content_length = headers
         .get(header::CONTENT_LENGTH)
@@ -231,12 +241,6 @@ async fn handle_proxy(
     let raw_body = match read_limited_body(body, max_request_bytes).await {
         Ok(bytes) => bytes,
         Err(response) => return response,
-    };
-
-    // 2. Authenticate (401 is not recorded in usage).
-    let token = match auth::authenticate(&cfg, &headers) {
-        Ok(token) => token,
-        Err(err) => return auth_error(err),
     };
 
     // 3. Parse JSON object, require string model.
@@ -411,94 +415,8 @@ async fn handle_proxy(
             );
         }
     };
-    // 7. Atomic budget admission (fail closed). Reserve conservative
-    // estimated tokens/USD and insert the in_progress row before upstream.
-    let input_est = (u64::try_from(raw_body.len()).unwrap_or(u64::MAX) / 4).max(1);
-    let output_est = requested_output_tokens.unwrap_or_else(|| {
-        resolution
-            .route
-            .max_output_tokens
-            .unwrap_or(16_384)
-            .min(16_384)
-    });
-    let reserve_usd = resolution
-        .route
-        .costs
-        .as_ref()
-        .map(|costs| {
-            (input_est as f64 * costs.input + output_est as f64 * costs.output) / 1_000_000.0
-        })
-        .unwrap_or(0.0);
-    let reserve = Reservation {
-        tokens: input_est.saturating_add(output_est),
-        usd: reserve_usd,
-    };
-    let base_rec = NewUsage {
-        started_at_ms,
-        finished_at_ms: None,
-        token_id: token.id.clone(),
-        route_id: Some(resolution.route.id.clone()),
-        requested_model: requested_model.clone(),
-        upstream_model: Some(resolution.upstream_model.clone()),
-        provider: Some(resolution.provider.id.clone()),
-        endpoint: endpoint.path().to_string(),
-        status: None,
-        stream: stream_requested,
-        outcome: String::new(),
-        input_tokens: None,
-        output_tokens: None,
-        cache_read_tokens: None,
-        cost_usd: None,
-        duration_ms: None,
-        error: None,
-    };
-    let admission = AdmissionRequest {
-        rec: base_rec.clone(),
-        token_budget: token.monthly_token_budget,
-        usd_budget: token.monthly_usd_budget,
-        reserve,
-    };
-    let row_id = match state.db.admit(admission).await {
-        Ok(row_id) => row_id,
-        Err(AdmitError::Budget(_)) => {
-            let status = StatusCode::TOO_MANY_REQUESTS;
-            record_rejected(
-                &state,
-                started_at_ms,
-                &token,
-                &requested_model,
-                Some((
-                    &resolution.route.id,
-                    &resolution.upstream_model,
-                    &resolution.provider.id,
-                )),
-                endpoint,
-                stream_requested,
-                status,
-                "budget_exceeded",
-            )
-            .await;
-            tracing::warn!("monthly budget exceeded");
-            return openai_error(
-                status,
-                "budget_exceeded",
-                "monthly budget exceeded",
-                Some(seconds_until_next_month()),
-            );
-        }
-        Err(AdmitError::Unavailable(err)) => {
-            tracing::error!(error = %err, "usage admission unavailable");
-            return openai_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "service_unavailable",
-                "service temporarily unavailable",
-                None,
-            );
-        }
-    };
-
-    // 7. Build fallback chain (allowed + compatible fallbacks only, in
-    // configured order; nested fallback routes are flattened breadth-first).
+    // 7. Build the allowed, endpoint-compatible fallback chain before
+    // admission so reservations cover every possible attempt.
     let primary_route_id = resolution.route.id.clone();
     let primary_fallbacks = resolution.route.fallbacks.clone();
     let mut attempts: Vec<RouteResolution<'_>> = vec![resolution];
@@ -531,6 +449,95 @@ async fn handle_proxy(
         }
         queue.extend(nested);
     }
+
+    // 8. Atomic budget admission (fail closed). Reserve conservatively across
+    // all possible attempts: max output token estimate and max priced cost
+    // estimate (routes without costs are skipped for USD estimation; configure
+    // costs on every fallback when enforcing a USD budget).
+    let input_est = (u64::try_from(raw_body.len()).unwrap_or(u64::MAX) / 4).max(1);
+    let mut max_output_est: u64 = 0;
+    let mut max_reserve_usd: f64 = 0.0;
+    for target in &attempts {
+        let attempt_output_est = requested_output_tokens
+            .unwrap_or_else(|| target.route.max_output_tokens.unwrap_or(16_384).min(16_384));
+        max_output_est = max_output_est.max(attempt_output_est);
+        if let Some(costs) = &target.route.costs {
+            let estimate = (input_est as f64 * costs.input
+                + attempt_output_est as f64 * costs.output)
+                / 1_000_000.0;
+            if estimate.is_finite() && estimate > max_reserve_usd {
+                max_reserve_usd = estimate;
+            }
+        }
+    }
+    let reserve = Reservation {
+        tokens: input_est.saturating_add(max_output_est),
+        usd: max_reserve_usd,
+    };
+    let primary = &attempts[0];
+    let base_rec = NewUsage {
+        started_at_ms,
+        finished_at_ms: None,
+        token_id: token.id.clone(),
+        route_id: Some(primary.route.id.clone()),
+        requested_model: requested_model.clone(),
+        upstream_model: Some(primary.upstream_model.clone()),
+        provider: Some(primary.provider.id.clone()),
+        endpoint: endpoint.path().to_string(),
+        status: None,
+        stream: stream_requested,
+        outcome: String::new(),
+        input_tokens: None,
+        output_tokens: None,
+        cache_read_tokens: None,
+        cost_usd: None,
+        duration_ms: None,
+        error: None,
+    };
+    let admission = AdmissionRequest {
+        rec: base_rec.clone(),
+        token_budget: token.monthly_token_budget,
+        usd_budget: token.monthly_usd_budget,
+        reserve,
+    };
+    let row_id = match state.db.admit(admission).await {
+        Ok(row_id) => row_id,
+        Err(AdmitError::Budget(_)) => {
+            let status = StatusCode::TOO_MANY_REQUESTS;
+            record_rejected(
+                &state,
+                started_at_ms,
+                &token,
+                &requested_model,
+                Some((
+                    &primary.route.id,
+                    &primary.upstream_model,
+                    &primary.provider.id,
+                )),
+                endpoint,
+                stream_requested,
+                status,
+                "budget_exceeded",
+            )
+            .await;
+            tracing::warn!("monthly budget exceeded");
+            return openai_error(
+                status,
+                "budget_exceeded",
+                "monthly budget exceeded",
+                Some(seconds_until_next_month()),
+            );
+        }
+        Err(AdmitError::Unavailable(err)) => {
+            tracing::error!(error = %err, "usage admission unavailable");
+            return openai_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "service_unavailable",
+                "service temporarily unavailable",
+                None,
+            );
+        }
+    };
 
     let mut rec = base_rec;
     #[derive(Clone, Copy)]
@@ -591,7 +598,6 @@ async fn handle_proxy(
                 }
             };
 
-        let client = state.http();
         let request = client.post(url).headers(request_headers).body(body_bytes);
 
         let headers_timeout = Duration::from_secs(
@@ -928,9 +934,12 @@ impl StreamState {
             FinalizeReason::Eof => {
                 if status_is_error || parser_error {
                     ("error", Some("upstream_error"))
-                } else if self.parser.is_complete() {
+                } else if self.parser.is_complete() || self.parser.overflowed() {
+                    // Clean EOF is successful even when parsing was skipped due
+                    // to intentional parser buffer caps (usage stays unknown),
+                    // for both non-stream JSON and SSE.
                     ("ok", None)
-                } else if self.parser.overflowed() || self.parser.parse_failed() {
+                } else if self.parser.parse_failed() {
                     ("incomplete", Some("stream_parse_error"))
                 } else {
                     ("incomplete", Some("stream_incomplete"))

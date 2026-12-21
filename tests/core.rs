@@ -1557,3 +1557,169 @@ tokens:
     assert_eq!(rows[1].error.as_deref(), Some("budget_exceeded"));
     assert_eq!(rows[1].status, Some(429));
 }
+
+#[tokio::test]
+async fn fallback_cost_is_reserved_before_admission_concurrently() {
+    let (mock_base, capture) = spawn_mock(|_| {
+        json_response(
+            200,
+            json!({"id": "ok", "usage": {"prompt_tokens": 1, "completion_tokens": 1}}),
+        )
+    })
+    .await;
+    let yaml = format!(
+        r#"
+version: 1
+limits:
+  connect_timeout_secs: 2
+  provider_timeout_secs: 5
+providers:
+  - id: mock
+    base_url: "{mock_base}/v1"
+    auth: none
+routes:
+  - id: primary-free
+    match: "free-model"
+    provider: mock
+    upstream_model: "primary-upstream"
+    fallbacks: [fallback-expensive]
+    max_output_tokens: 128
+  - id: fallback-expensive
+    match: "expensive-model"
+    provider: mock
+    upstream_model: "expensive-upstream"
+    max_output_tokens: 4096
+    costs:
+      input: 1000.0
+      output: 1000.0
+      cache_read: 0.0
+tokens:
+  - id: usd
+    token: "usd-token"
+    allowed_routes: ["primary-free", "fallback-expensive"]
+    monthly_usd_budget: 1.0
+  - id: tokens
+    token: "tok-token"
+    allowed_routes: ["primary-free", "fallback-expensive"]
+    monthly_token_budget: 1000
+"#
+    );
+    let app = spawn_app_full(&yaml).await;
+    let body = json!({"model": "free-model", "messages": []});
+
+    // Concurrent requests: expensive fallback reservation (~4.1 USD) exceeds
+    // the 1 USD budget even though the primary route has no configured costs.
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let base = app.base.clone();
+        let body = body.clone();
+        handles.push(tokio::spawn(async move {
+            post_json(&base, "/v1/chat/completions", Some("usd-token"), &[], &body).await
+        }));
+    }
+    for handle in handles {
+        let (status, _, bytes) = handle.await.unwrap();
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["error"]["code"], "budget_exceeded");
+        assert_eq!(value["error"]["message"], "monthly budget exceeded");
+    }
+
+    // Token reservation also uses the fallback route's larger max_output_tokens.
+    let (status, _, bytes) = post_json(
+        &app.base,
+        "/v1/chat/completions",
+        Some("tok-token"),
+        &[],
+        &body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(value["error"]["code"], "budget_exceeded");
+
+    assert!(capture.lock().unwrap().is_empty());
+    let rows = wait_for_usage_rows(&app.db_path, 9).await;
+    assert!(rows.len() >= 9, "rows: {rows:?}");
+    for row in &rows {
+        assert_eq!(row.outcome, "rejected");
+        assert_eq!(row.status, Some(429));
+        assert_eq!(row.error.as_deref(), Some("budget_exceeded"));
+    }
+}
+
+#[tokio::test]
+async fn auth_precedes_body_buffering_and_size_check() {
+    let (mock_base, capture) = spawn_mock(|_| json_response(200, json!({}))).await;
+    let yaml = base_yaml(&format!("{mock_base}/v1"), &format!("{mock_base}/v1"), 256);
+    let app = spawn_app_full(&yaml).await;
+    let large_body = json!({
+        "model": "go/model-a",
+        "messages": [{"role": "user", "content": "x".repeat(2048)}]
+    });
+
+    for token in [None, Some("wrong-token")] {
+        let (status, _, bytes) =
+            post_json(&app.base, "/v1/chat/completions", token, &[], &large_body).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_body_redacted(&bytes, &["client-token", "limited-token", "main", "mock"]);
+    }
+
+    let (status, _, bytes) = post_json(
+        &app.base,
+        "/v1/chat/completions",
+        Some("client-token"),
+        &[],
+        &large_body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_body_redacted(&bytes, &["client-token", "main", "mock"]);
+    assert!(capture.lock().unwrap().is_empty());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        read_usage_rows(&app.db_path).is_empty(),
+        "401/413 must not record usage rows"
+    );
+}
+
+#[tokio::test]
+async fn large_valid_json_beyond_parser_cap_is_ok_with_unknown_usage() {
+    let body_bytes = serde_json::to_vec(&json!({
+        "id": "huge",
+        "padding": "x".repeat(8_500_000),
+        "usage": {"prompt_tokens": 1, "completion_tokens": 2}
+    }))
+    .unwrap();
+    assert!(body_bytes.len() > llmgate::usage::MAX_JSON_BODY_BYTES);
+    let expected_len = body_bytes.len();
+    let upstream_bytes = Bytes::from(body_bytes);
+    let (mock_base, _capture) =
+        spawn_mock(move |_| raw_response(200, "application/json", upstream_bytes.clone())).await;
+    let yaml = base_yaml(
+        &format!("{mock_base}/v1"),
+        &format!("{mock_base}/v1"),
+        1_048_576,
+    );
+    let app = spawn_app_full(&yaml).await;
+
+    let (status, _, bytes) = post_json(
+        &app.base,
+        "/v1/chat/completions",
+        Some("client-token"),
+        &[],
+        &json!({"model": "other-model", "messages": []}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bytes.len(), expected_len);
+
+    let rows = wait_for_usage_rows(&app.db_path, 1).await;
+    assert_eq!(rows.len(), 1, "rows: {rows:?}");
+    assert_eq!(rows[0].outcome, "ok");
+    assert_eq!(rows[0].error, None);
+    assert_eq!(rows[0].status, Some(200));
+    assert_eq!(rows[0].input_tokens, None);
+    assert_eq!(rows[0].output_tokens, None);
+    assert_eq!(rows[0].cost_usd, None);
+}
