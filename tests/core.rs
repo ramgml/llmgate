@@ -1723,3 +1723,59 @@ async fn large_valid_json_beyond_parser_cap_is_ok_with_unknown_usage() {
     assert_eq!(rows[0].output_tokens, None);
     assert_eq!(rows[0].cost_usd, None);
 }
+
+#[tokio::test]
+async fn cache_read_pricing_is_reserved_for_usd_budget() {
+    let (mock_base, capture) = spawn_mock(|_| {
+        json_response(
+            200,
+            json!({"id": "ok", "usage": {"prompt_tokens": 1, "completion_tokens": 1}}),
+        )
+    })
+    .await;
+    let yaml = format!(
+        r#"
+version: 1
+limits:
+  connect_timeout_secs: 2
+  provider_timeout_secs: 5
+providers:
+  - id: mock
+    base_url: "{mock_base}/v1"
+    auth: none
+routes:
+  - id: cache-expensive
+    match: "cache-model"
+    provider: mock
+    upstream_model: "upstream"
+    max_output_tokens: 64
+    costs:
+      input: 0.1
+      output: 0.1
+      cache_read: 1000.0
+tokens:
+  - id: cacher
+    token: "cache-token"
+    allowed_routes: ["cache-expensive"]
+    monthly_usd_budget: 0.5
+"#
+    );
+    let app = spawn_app_full(&yaml).await;
+    // ~4000 body bytes => input_est ~1000 tokens; cache rate 1000/1M reserves ~$1 > $0.5.
+    let body = json!({
+        "model": "cache-model",
+        "messages": [{"role": "user", "content": "x".repeat(4000)}]
+    });
+    let (status, _, bytes) = post_json(
+        &app.base,
+        "/v1/chat/completions",
+        Some("cache-token"),
+        &[],
+        &body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(value["error"]["code"], "budget_exceeded");
+    assert!(capture.lock().unwrap().is_empty());
+}

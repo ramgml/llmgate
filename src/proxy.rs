@@ -462,7 +462,11 @@ async fn handle_proxy(
             .unwrap_or_else(|| target.route.max_output_tokens.unwrap_or(16_384).min(16_384));
         max_output_est = max_output_est.max(attempt_output_est);
         if let Some(costs) = &target.route.costs {
-            let estimate = (input_est as f64 * costs.input
+            // Upper-bound every compute_cost branch: an input token can be
+            // billed either at the regular input rate or at the cache-read
+            // rate (when cache_read > input), so reserve at max(input, cache_read).
+            let input_rate = costs.input.max(costs.cache_read);
+            let estimate = (input_est as f64 * input_rate
                 + attempt_output_est as f64 * costs.output)
                 / 1_000_000.0;
             if estimate.is_finite() && estimate > max_reserve_usd {
