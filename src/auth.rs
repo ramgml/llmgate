@@ -1,8 +1,9 @@
 //! Client token authentication and authorization.
-//! OWNER: control worker.
+//! OWNER: control worker (initial implementation by lead in scaffold).
 
-use crate::config::Config;
+use crate::config::{Config, sha256_bytes};
 use axum::http::HeaderMap;
+use subtle::ConstantTimeEq;
 
 #[derive(Clone, Debug)]
 pub struct TokenCtx {
@@ -42,9 +43,131 @@ impl AuthError {
     }
 }
 
-/// Extract the client token from `Authorization: Bearer ...` or `x-api-key`
-/// and match it against configured tokens in constant time.
+/// Extract token from `Authorization: Bearer <token>` or `x-api-key: <token>`.
+pub fn extract_token(headers: &HeaderMap) -> Option<String> {
+    if let Some(v) = headers.get(axum::http::header::AUTHORIZATION) {
+        if let Ok(s) = v.to_str() {
+            if let Some(rest) = s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")) {
+                let t = rest.trim();
+                if !t.is_empty() {
+                    return Some(t.to_string());
+                }
+            }
+        }
+    }
+    if let Some(v) = headers.get("x-api-key") {
+        if let Ok(s) = v.to_str() {
+            let t = s.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Match the client token against configured tokens in constant time.
 pub fn authenticate(cfg: &Config, headers: &HeaderMap) -> Result<TokenCtx, AuthError> {
-    let _ = (cfg, headers);
-    todo!("implement authenticate")
+    let raw = extract_token(headers).ok_or(AuthError::Missing)?;
+    let digest = sha256_bytes(raw.as_bytes());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+
+    let mut found = None;
+    for t in &cfg.tokens {
+        if let Some(hash) = t.token_hash {
+            if bool::from(hash.ct_eq(&digest)) {
+                found = Some(t);
+            }
+        }
+    }
+    let t = found.ok_or(AuthError::Invalid)?;
+    if !t.enabled {
+        return Err(AuthError::Disabled);
+    }
+    if let Some(exp) = t.expires_at {
+        if now >= exp {
+            return Err(AuthError::Expired);
+        }
+    }
+    Ok(TokenCtx {
+        id: t.id.clone(),
+        allowed_routes: t.allowed_routes.clone(),
+        rpm: t.rpm,
+        max_concurrent: t.max_concurrent,
+        monthly_token_budget: t.monthly_token_budget,
+        monthly_usd_budget: t.monthly_usd_budget,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::sha256_hex;
+
+    fn cfg_with(token_hash_yaml: &str) -> Config {
+        let yaml = format!(
+            r#"
+version: 1
+providers:
+  - id: p
+    base_url: http://127.0.0.1:1
+    auth: none
+routes:
+  - id: r
+    match: "m"
+    provider: p
+    upstream_model: "m"
+tokens:
+  - id: u
+    {token_hash_yaml}
+    allowed_routes: ["r"]
+"#
+        );
+        Config::parse_with_env(&yaml, |_| None).unwrap()
+    }
+
+    #[test]
+    fn accepts_bearer_and_x_api_key() {
+        let cfg = cfg_with(&format!("token_sha256: \"{}\"", sha256_hex(b"tok")));
+        let mut h = HeaderMap::new();
+        h.insert("authorization", "Bearer tok".parse().unwrap());
+        let ctx = authenticate(&cfg, &h).unwrap();
+        assert_eq!(ctx.id, "u");
+        assert!(ctx.allows_route("r"));
+        assert!(!ctx.allows_route("other"));
+
+        let mut h = HeaderMap::new();
+        h.insert("x-api-key", "tok".parse().unwrap());
+        assert_eq!(authenticate(&cfg, &h).unwrap().id, "u");
+    }
+
+    #[test]
+    fn rejects_missing_and_invalid() {
+        let cfg = cfg_with(&format!("token_sha256: \"{}\"", sha256_hex(b"tok")));
+        let h = HeaderMap::new();
+        assert!(matches!(authenticate(&cfg, &h), Err(AuthError::Missing)));
+        let mut h = HeaderMap::new();
+        h.insert("authorization", "Bearer nope".parse().unwrap());
+        assert!(matches!(authenticate(&cfg, &h), Err(AuthError::Invalid)));
+    }
+
+    #[test]
+    fn rejects_disabled_and_expired() {
+        let cfg = cfg_with(&format!(
+            "token_sha256: \"{}\"\n    enabled: false",
+            sha256_hex(b"tok")
+        ));
+        let mut h = HeaderMap::new();
+        h.insert("authorization", "Bearer tok".parse().unwrap());
+        assert!(matches!(authenticate(&cfg, &h), Err(AuthError::Disabled)));
+
+        let cfg = cfg_with(&format!(
+            "token_sha256: \"{}\"\n    expires_at: 1",
+            sha256_hex(b"tok")
+        ));
+        assert!(matches!(authenticate(&cfg, &h), Err(AuthError::Expired)));
+    }
 }

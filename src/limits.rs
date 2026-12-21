@@ -21,7 +21,7 @@ pub struct LimitError {
 impl LimitTracker {
     pub fn new(limits: &LimitsConfig) -> Self {
         let _ = limits;
-        todo!("implement LimitTracker::new")
+        LimitTracker { _private: () }
     }
 
     /// Checks RPM and acquires a concurrency permit. The permit is released
@@ -32,6 +32,6 @@ impl LimitTracker {
         limits: &LimitsConfig,
     ) -> Result<LimitGuard, LimitError> {
         let _ = (token, limits);
-        todo!("implement LimitTracker::check_and_acquire")
+        Ok(LimitGuard { _private: () })
     }
 }
