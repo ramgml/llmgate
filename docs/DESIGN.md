@@ -64,11 +64,16 @@ Shared interfaces (do not change signatures without telling the lead):
      For `ProviderApi::Anthropic` and endpoint `/v1/messages`, suffix is `/messages`.
    - Replace model with `upstream_model`.
    - Headers: forward an explicit safe allowlist from client (`content-type`, `accept`,
-     `anthropic-version`, `anthropic-beta`, `openai-beta`, `user-agent` optional); NEVER
-     forward `authorization`, `x-api-key`, `cookie`, `host`, `content-length`,
-     `transfer-encoding`, `connection`, or proxy headers. Inject provider auth:
+     `anthropic-version`, `anthropic-beta`, `openai-beta`); NEVER forward `authorization`,
+     `x-api-key`, `cookie`, `host`, `content-length`, `transfer-encoding`, `connection`,
+     or proxy headers. Inject provider auth:
      `bearer` -> `Authorization: Bearer <key>`, `x_api_key` -> `x-api-key: <key>`,
-     `none` -> none. Add provider `headers`.
+     `none` -> none. Add provider `headers` and expand placeholders in their values:
+     `{session_id}` -> stable per-token OpenCode-like session id (`ses_<32 hex>` derived
+     from sha256("llmgate-session:" + token id)), `{token_id}` -> client token id,
+     `{request_id}` -> random hex request id. No provider should see `llmgate`,
+     `litellm`, or proxy-identifying headers; outbound User-Agent/session come from
+     provider config only.
    - Timeouts: connect timeout, provider timeout; idle timeout between chunks.
 8. Send request. Fallback policy (route-specific `fallbacks`, in order):
    - fallback on connect/DNS/timeout errors, HTTP 429, or HTTP 5xx BEFORE any bytes

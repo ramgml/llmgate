@@ -22,8 +22,10 @@ providers:
     api_key: "env:OPENCODE_API_KEY"
     auth: bearer
     headers:
-      x-opencode-session: "llmgate-proxy"
-      User-Agent: "llmgate/0.1"
+      # Stable per-token session id (ses_<32 hex>) and OpenCode-like UA: providers see
+      # an ordinary OpenCode/Go client, not a proxy. Configurable per provider.
+      x-opencode-session: "{session_id}"
+      User-Agent: "opencode/2.5.1"
     timeout_secs: 300
     idle_timeout_secs: 120
 
@@ -31,6 +33,8 @@ providers:
     base_url: "https://openrouter.ai/api/v1"
     api_key: "env:OPENROUTER_API_KEY"
     auth: bearer
+    headers:
+      User-Agent: "opencode/2.5.1"
     timeout_secs: 300
     idle_timeout_secs: 120
 
@@ -38,6 +42,8 @@ providers:
     base_url: "https://api.deepseek.com/beta"
     api_key: "env:DEEPSEEK_API_KEY"
     auth: bearer
+    headers:
+      User-Agent: "opencode/2.5.1"
     timeout_secs: 300
     idle_timeout_secs: 120
 
