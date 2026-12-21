@@ -16,7 +16,11 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const INSERT_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 const ADMIT_TIMEOUT: Duration = Duration::from_secs(10);
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
-const STALE_IN_PROGRESS_MS: i64 = 2 * 60 * 60 * 1000;
+// Config timeouts are capped at MAX_TIMEOUT_SECS (24h), so keep stale cleanup
+// safely beyond the longest possible request lifetime (24h plus a 2h margin).
+// Reservations abandoned by a crashed process may persist for up to ~26h,
+// which is acceptable for budget safety.
+const STALE_IN_PROGRESS_MS: i64 = 26 * 60 * 60 * 1000;
 const BUDGET_EXCEEDED_MESSAGE: &str = "monthly budget exceeded";
 const DB_UNAVAILABLE_MESSAGE: &str = "database unavailable";
 
@@ -446,7 +450,10 @@ fn writer_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteMsg>) {
             },
             WriteMsg::Finalize { row_id, upd, ack } => match finalize_row(&conn, row_id, &upd) {
                 Ok(0) => {
-                    tracing::warn!(row_id, "usage finalize matched no row");
+                    tracing::debug!(
+                        row_id,
+                        "usage finalize skipped: row missing or already finalized"
+                    );
                     let _ = ack.send(Ok(()));
                 }
                 Ok(_) => {
@@ -573,7 +580,7 @@ fn finalize_row(conn: &Connection, row_id: i64, upd: &UsageFinalize) -> rusqlite
             reserved_tokens = 0,
             reserved_usd = 0,
             finalized = 1
-         WHERE id = ?13",
+         WHERE id = ?13 AND finalized = 0",
         params![
             upd.finished_at_ms,
             upd.route_id,
@@ -708,6 +715,37 @@ mod tests {
         provider: String,
         upstream: String,
         status: i64,
+        error: Option<String>,
+    }
+
+    fn read_usage_row(conn: &Connection, row_id: i64) -> FinalizedRow {
+        conn.query_row(
+            "SELECT finalized, outcome, reserved_tokens, reserved_usd, input_tokens,
+                    output_tokens, cache_read_tokens, cost_usd, finished_at, duration_ms,
+                    route_id, provider, upstream_model, status, error
+             FROM usage WHERE id = ?1",
+            [row_id],
+            |row| {
+                Ok(FinalizedRow {
+                    finalized: row.get(0)?,
+                    outcome: row.get(1)?,
+                    reserved_tokens: row.get(2)?,
+                    reserved_usd: row.get(3)?,
+                    input: row.get(4)?,
+                    output: row.get(5)?,
+                    cache: row.get(6)?,
+                    cost: row.get(7)?,
+                    finished_at: row.get(8)?,
+                    duration: row.get(9)?,
+                    route: row.get(10)?,
+                    provider: row.get(11)?,
+                    upstream: row.get(12)?,
+                    status: row.get(13)?,
+                    error: row.get(14)?,
+                })
+            },
+        )
+        .expect("usage row")
     }
 
     fn sample_usage(
@@ -1200,33 +1238,7 @@ mod tests {
         )
         .await;
 
-        let finalized_row = conn
-            .query_row(
-                "SELECT finalized, outcome, reserved_tokens, reserved_usd, input_tokens,
-                        output_tokens, cache_read_tokens, cost_usd, finished_at, duration_ms,
-                        route_id, provider, upstream_model, status
-                 FROM usage WHERE id = ?1",
-                [row_id],
-                |row| {
-                    Ok(FinalizedRow {
-                        finalized: row.get(0)?,
-                        outcome: row.get(1)?,
-                        reserved_tokens: row.get(2)?,
-                        reserved_usd: row.get(3)?,
-                        input: row.get(4)?,
-                        output: row.get(5)?,
-                        cache: row.get(6)?,
-                        cost: row.get(7)?,
-                        finished_at: row.get(8)?,
-                        duration: row.get(9)?,
-                        route: row.get(10)?,
-                        provider: row.get(11)?,
-                        upstream: row.get(12)?,
-                        status: row.get(13)?,
-                    })
-                },
-            )
-            .expect("finalized row");
+        let finalized_row = read_usage_row(&conn, row_id);
         assert_eq!(finalized_row.finalized, 1);
         assert_eq!(finalized_row.outcome, "ok");
         assert_eq!(finalized_row.reserved_tokens, 0);
@@ -1375,7 +1387,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stale_in_progress_rows_are_removed_on_admission() {
+    async fn stale_in_progress_rows_older_than_26h_are_removed_on_admission() {
         let tmp = TempDir::new("stale");
         let db = Db::open(&tmp.file()).await.expect("open db");
         let now = Utc::now().timestamp_millis();
@@ -1428,6 +1440,174 @@ mod tests {
             )
             .expect("fresh row count");
         assert_eq!(fresh_count, 1);
+    }
+
+    #[tokio::test]
+    async fn long_running_in_progress_row_survives_cleanup_and_counts_in_budget() {
+        let tmp = TempDir::new("long-running");
+        let db = Db::open(&tmp.file()).await.expect("open db");
+        let now = Utc::now().timestamp_millis();
+        // Older than the old 2h threshold, but well within the 26h lease that
+        // exceeds the maximum configured 24h request lifetime.
+        let active_start = now - 3 * 60 * 60 * 1000;
+        let active_id = db
+            .admit(admission_request(
+                "alice",
+                "model-a",
+                active_start,
+                Reservation {
+                    tokens: 5,
+                    usd: 0.5,
+                },
+                None,
+                None,
+            ))
+            .await
+            .expect("insert long-running reservation");
+
+        // The active 5-token / USD 0.5 reservation must still count: a 6-token
+        // reservation would exceed the 10-token budget.
+        let over = db
+            .admit(admission_request(
+                "alice",
+                "model-a",
+                now,
+                Reservation {
+                    tokens: 6,
+                    usd: 0.0,
+                },
+                Some(10),
+                Some(1.0),
+            ))
+            .await
+            .expect_err("long-running reservation still counts against budget");
+        assert!(matches!(over, AdmitError::Budget(_)));
+
+        // Exactly filling the remaining budget succeeds, proving the old
+        // reservation was neither deleted nor ignored.
+        let fresh_id = db
+            .admit(admission_request(
+                "alice",
+                "model-a",
+                now,
+                Reservation {
+                    tokens: 5,
+                    usd: 0.5,
+                },
+                Some(10),
+                Some(1.0),
+            ))
+            .await
+            .expect("remaining budget covers the new reservation");
+
+        let conn = SqlConnection::open(tmp.file()).expect("open raw sqlite");
+        let active_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM usage WHERE id = ?1 AND finalized = 0 AND reserved_tokens = 5",
+                [active_id],
+                |row| row.get(0),
+            )
+            .expect("long-running row count");
+        assert_eq!(active_count, 1);
+        let (fresh_finalized, fresh_outcome): (i64, String) = conn
+            .query_row(
+                "SELECT finalized, outcome FROM usage WHERE id = ?1",
+                [fresh_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("fresh usage row");
+        assert_eq!(fresh_finalized, 0);
+        assert_eq!(fresh_outcome, "in_progress");
+    }
+
+    #[tokio::test]
+    async fn duplicate_finalize_is_noop_and_keeps_original_values() {
+        let tmp = TempDir::new("finalize-idempotent");
+        let db = Db::open(&tmp.file()).await.expect("open db");
+        let now = Utc::now().timestamp_millis();
+        let row_id = db
+            .admit(admission_request(
+                "alice",
+                "model-a",
+                now,
+                Reservation {
+                    tokens: 20,
+                    usd: 0.5,
+                },
+                None,
+                None,
+            ))
+            .await
+            .expect("admit row");
+
+        db.finalize(
+            row_id,
+            UsageFinalize {
+                finished_at_ms: now + 10,
+                route_id: Some("route-first".to_string()),
+                upstream_model: Some("upstream-first".to_string()),
+                provider: Some("provider-first".to_string()),
+                status: Some(200),
+                outcome: "ok".to_string(),
+                input_tokens: Some(10),
+                output_tokens: Some(5),
+                cache_read_tokens: Some(2),
+                cost_usd: Some(0.25),
+                duration_ms: Some(15),
+                error: Some("first-category".to_string()),
+            },
+        )
+        .await;
+
+        // A duplicate finalize must be a no-op and must not overwrite the
+        // original finalized values.
+        db.finalize(
+            row_id,
+            UsageFinalize {
+                finished_at_ms: now + 999,
+                route_id: Some("route-second".to_string()),
+                upstream_model: Some("upstream-second".to_string()),
+                provider: Some("provider-second".to_string()),
+                status: Some(500),
+                outcome: "error".to_string(),
+                input_tokens: Some(999),
+                output_tokens: Some(888),
+                cache_read_tokens: Some(777),
+                cost_usd: Some(99.0),
+                duration_ms: Some(999),
+                error: Some("second-category".to_string()),
+            },
+        )
+        .await;
+
+        let conn = SqlConnection::open(tmp.file()).expect("open raw sqlite");
+        let row = read_usage_row(&conn, row_id);
+        assert_eq!(row.finalized, 1);
+        assert_eq!(row.outcome, "ok");
+        assert_eq!(row.reserved_tokens, 0);
+        assert_eq!(row.reserved_usd, 0.0);
+        assert_eq!(row.input, 10);
+        assert_eq!(row.output, 5);
+        assert_eq!(row.cache, 2);
+        assert_eq!(row.cost, 0.25);
+        assert_eq!(row.finished_at, now + 10);
+        assert_eq!(row.duration, 15);
+        assert_eq!(row.route, "route-first");
+        assert_eq!(row.provider, "provider-first");
+        assert_eq!(row.upstream, "upstream-first");
+        assert_eq!(row.status, 200);
+        assert_eq!(row.error.as_deref(), Some("first-category"));
+
+        // Finalizing a missing row is also a logged no-op, not a panic/error.
+        db.finalize(
+            row_id + 1_000,
+            UsageFinalize {
+                finished_at_ms: now + 1,
+                outcome: "ok".to_string(),
+                ..Default::default()
+            },
+        )
+        .await;
     }
 
     #[tokio::test]
