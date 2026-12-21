@@ -620,18 +620,40 @@ fn validate_provider_headers(p: &ProviderConfig) -> Result<()> {
         "upgrade",
         "forwarded",
         "via",
-        "x-forwarded-for",
-        "x-forwarded-host",
-        "x-forwarded-proto",
+        "x-real-ip",
+        "x-client-ip",
+        "cf-connecting-ip",
+        "true-client-ip",
     ];
+    const FORBIDDEN_PREFIXES: &[&str] = &["proxy-", "x-proxy-", "x-forwarded-", "x-original-"];
     const IDENTIFYING_SUBSTRINGS: &[&str] = &["llmgate", "litellm", "llmproxy", "llm-proxy"];
 
     let mut has_session = false;
     for (name, value) in &p.headers {
+        if http::HeaderName::from_bytes(name.as_bytes()).is_err() {
+            bail!("provider '{}' has invalid header name '{}'", p.id, name);
+        }
         let lower = name.to_ascii_lowercase();
-        if FORBIDDEN_HEADERS.contains(&lower.as_str()) || lower.starts_with("proxy-") {
+        if FORBIDDEN_HEADERS.contains(&lower.as_str())
+            || FORBIDDEN_PREFIXES
+                .iter()
+                .any(|prefix| lower.starts_with(prefix))
+        {
             bail!(
                 "provider '{}' header '{}' is reserved/forbidden",
+                p.id,
+                name
+            );
+        }
+        // Validate header value syntax after placeholder substitution with
+        // safe sample values (templates are expanded per request).
+        let sample = value
+            .replace("{session_id}", "ses_0123456789abcdef0123456789abcdef")
+            .replace("{token_id}", "client")
+            .replace("{request_id}", "0123456789abcdef0123456789abcdef");
+        if http::HeaderValue::from_str(&sample).is_err() {
+            bail!(
+                "provider '{}' header '{}' has invalid value syntax",
                 p.id,
                 name
             );
@@ -857,6 +879,63 @@ tokens:
         );
         let cfg = Config::parse_with_env(&yaml, |_| None).unwrap();
         assert_eq!(cfg.tokens[0].token_hash.unwrap(), sha256_bytes(b"secret"));
+    }
+
+    #[test]
+    fn rejects_bad_provider_headers_and_urls() {
+        let env = |k: &str| match k {
+            "OPENCODE_API_KEY" | "OPENROUTER_API_KEY" | "DEEPSEEK_API_KEY" | "TOKEN_PI" => {
+                Some("x".into())
+            }
+            _ => None,
+        };
+        let cases = [
+            (
+                "x-opencode-session: \"llmgate\"",
+                "x-opencode-session: \"{session_id}\"",
+            ),
+            (
+                "x-opencode-session: \"{session_id}\"",
+                "x-opencode-session: \"{token_id}\"",
+            ),
+            (
+                "x-opencode-session: \"{session_id}\"",
+                "x-real-ip: \"1.2.3.4\"",
+            ),
+            (
+                "x-opencode-session: \"{session_id}\"",
+                "x-proxy-id: \"foo\"",
+            ),
+            ("x-opencode-session: \"{session_id}\"", "bad header: \"x\""),
+            (
+                "x-opencode-session: \"{session_id}\"",
+                "User-Agent: \"bad\nvalue\"",
+            ),
+            (
+                "x-opencode-session: \"{session_id}\"",
+                "authorization: \"Bearer x\"",
+            ),
+        ];
+        for (from, to) in cases {
+            let bad = YAML.replacen(from, to, 1);
+            assert!(
+                Config::parse_with_env(&bad, env).is_err(),
+                "expected rejection for {to}"
+            );
+        }
+        // base_url with userinfo/query/fragment is rejected
+        for replacement in [
+            "https://user:pass@opencode.ai/inference/go/openai/v1",
+            "https://opencode.ai/inference/go/openai/v1?x=1",
+            "https://opencode.ai/inference/go/openai/v1#frag",
+            "https://opencode.ai/inference/go/../openai/v1",
+        ] {
+            let bad = YAML.replacen("https://opencode.ai/inference/go/openai/v1", replacement, 1);
+            assert!(
+                Config::parse_with_env(&bad, env).is_err(),
+                "expected rejection for {replacement}"
+            );
+        }
     }
 
     #[test]

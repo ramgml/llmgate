@@ -216,3 +216,38 @@ hashed at load. Token fields: `id`, `name`, `enabled`, `expires_at`,
   entries are removed when their count returns to zero.
 - **CLI/report:** `llmgate usage` ignores or separately reports `in_progress` rows;
   budget sums include active reservations only in admission checks.
+
+### Follow-up review decisions (round 3)
+
+- **Fallback reservations:** the allowed/endpoint-compatible fallback chain is
+  built before admission, and the reservation takes the maximum estimated
+  tokens/cost across every possible attempt (per-attempt output cap and route
+  costs). A route without configured `costs` reserves 0 USD for that attempt;
+  USD budgets are only strictly meaningful when every route in the chain has
+  `costs` configured (documented limitation).
+- **Budgets are reservation-estimate based (M1):** token/USD budgets are enforced
+  fail-closed against finalized usage + conservative in-flight reservations
+  (input = max(1, body_bytes/4), output = requested max_tokens or
+  min(route.max_output_tokens, 16384)). Tokenization or provider reported usage
+  above the estimate can exceed the nominal budget on the finalizing request;
+  we do not claim exact hard USD/token enforcement beyond this reservation model.
+- **Stale reservation cleanup:** threshold is 26h (> max allowed request lifetime
+  24h + margin), so legitimately long requests are never deleted; after a crash
+  an orphan reservation can persist up to 26h.
+- **Auth before body (M2):** token authentication happens before reading the
+  request body; unauthenticated requests never buffer the capped body.
+- **Parser overflow (M3):** buffer-cap overflow (SSE event/line > 1 MiB, JSON
+  retention > 8 MiB) only skips usage parsing. A clean HTTP <400 EOF after
+  intentional overflow is recorded as `ok` with unknown usage (no error
+  category); genuine transport/timeout/client-drop/abrupt EOF (when not
+  overflowed) remains `incomplete` or `error`.
+- **Config validation:** provider header names and values (after placeholder
+  sample substitution) are validated at load; proxy header prefixes
+  (`proxy-`, `x-proxy-`, `x-forwarded-`, `x-original-`) and common proxy
+  identity headers (`x-real-ip`, `x-client-ip`, `cf-connecting-ip`,
+  `true-client-ip`) are forbidden.
+- **Finalize idempotency:** `UPDATE ... WHERE id=? AND finalized=0`; duplicate
+  finalize is a no-op.
+- **Secrets in memory (m8):** `env:` provider secrets are resolved into process
+  memory (`Arc<Config>`) for outbound auth only; they are never logged or
+  persisted, and config on disk can keep only `env:` references.
