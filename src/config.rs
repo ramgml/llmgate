@@ -379,16 +379,15 @@ impl Config {
                     }
                 }
             }
-            if let Some(c) = &r.costs {
-                if !c.input.is_finite()
+            if let Some(c) = &r.costs
+                && (!c.input.is_finite()
                     || !c.output.is_finite()
                     || !c.cache_read.is_finite()
                     || c.input < 0.0
                     || c.output < 0.0
-                    || c.cache_read < 0.0
-                {
-                    bail!("route '{}' has invalid costs", r.id);
-                }
+                    || c.cache_read < 0.0)
+            {
+                bail!("route '{}' has invalid costs", r.id);
             }
         }
 
@@ -397,9 +396,9 @@ impl Config {
             self.routes.iter().map(|r| (r.id.as_str(), r)).collect();
         for r in &self.routes {
             for fb in &r.fallbacks {
-                let target = by_id
-                    .get(fb.as_str())
-                    .ok_or_else(|| anyhow!("route '{}' falls back to unknown route '{}'", r.id, fb))?;
+                let target = by_id.get(fb.as_str()).ok_or_else(|| {
+                    anyhow!("route '{}' falls back to unknown route '{}'", r.id, fb)
+                })?;
                 if !target.is_exact() {
                     bail!(
                         "route '{}' falls back to '{}', which must be an exact-match route",
@@ -414,10 +413,10 @@ impl Config {
                 if id == r.id {
                     bail!("route '{}' has a fallback cycle", r.id);
                 }
-                if seen.insert(id) {
-                    if let Some(node) = by_id.get(id) {
-                        stack.extend(node.fallbacks.iter().map(|s| s.as_str()));
-                    }
+                if seen.insert(id)
+                    && let Some(node) = by_id.get(id)
+                {
+                    stack.extend(node.fallbacks.iter().map(|s| s.as_str()));
                 }
             }
         }
@@ -451,10 +450,10 @@ impl Config {
             if t.max_concurrent == Some(0) {
                 bail!("token '{}' max_concurrent must be > 0", t.id);
             }
-            if let Some(b) = t.monthly_usd_budget {
-                if !b.is_finite() || b < 0.0 {
-                    bail!("token '{}' monthly_usd_budget must be >= 0", t.id);
-                }
+            if let Some(b) = t.monthly_usd_budget
+                && (!b.is_finite() || b < 0.0)
+            {
+                bail!("token '{}' monthly_usd_budget must be >= 0", t.id);
             }
         }
         Ok(())
@@ -470,10 +469,10 @@ impl Config {
 
     /// Normalize a client model name (strip `litellm/` compatibility prefix).
     pub fn normalize_model<'a>(&self, requested: &'a str) -> (&'a str, bool) {
-        if self.compat.strip_litellm_prefix {
-            if let Some(rest) = requested.strip_prefix("litellm/") {
-                return (rest, true);
-            }
+        if self.compat.strip_litellm_prefix
+            && let Some(rest) = requested.strip_prefix("litellm/")
+        {
+            return (rest, true);
         }
         (requested, false)
     }
@@ -484,21 +483,22 @@ impl Config {
         // Exact wins; otherwise longest prefix.
         let mut selected: Option<&RouteConfig> = None;
         for r in &self.routes {
-            if let RouteMatch::Exact(m) = &r.parsed_match {
-                if m == normalized {
-                    selected = Some(r);
-                    break;
-                }
+            if let RouteMatch::Exact(m) = &r.parsed_match
+                && m == normalized
+            {
+                selected = Some(r);
+                break;
             }
         }
         if selected.is_none() {
             let mut best_len = 0usize;
             for r in &self.routes {
-                if let RouteMatch::Prefix(p) = &r.parsed_match {
-                    if normalized.starts_with(p.as_str()) && p.len() > best_len {
-                        best_len = p.len();
-                        selected = Some(r);
-                    }
+                if let RouteMatch::Prefix(p) = &r.parsed_match
+                    && normalized.starts_with(p.as_str())
+                    && p.len() > best_len
+                {
+                    best_len = p.len();
+                    selected = Some(r);
                 }
             }
         }
@@ -535,10 +535,7 @@ impl Config {
             return None;
         };
         let provider = self.provider(&route.provider)?;
-        let upstream = route
-            .upstream_model
-            .clone()
-            .unwrap_or_else(|| m.clone());
+        let upstream = route.upstream_model.clone().unwrap_or_else(|| m.clone());
         Some(RouteResolution {
             route,
             provider,
@@ -698,7 +695,9 @@ tokens:
         assert!(r.was_litellm_prefixed);
         assert_eq!(r.normalized_model, "go/deepseek-v4.1-flash");
 
-        let r = cfg.resolve_route("litellm/openrouter/google/gemini-4-hydrogen").unwrap();
+        let r = cfg
+            .resolve_route("litellm/openrouter/google/gemini-4-hydrogen")
+            .unwrap();
         assert_eq!(r.route.id, "openrouter-any");
         assert_eq!(r.upstream_model, "google/gemini-4-hydrogen");
     }
@@ -735,10 +734,7 @@ tokens:
             sha256_hex(b"secret")
         );
         let cfg = Config::parse_with_env(&yaml, |_| None).unwrap();
-        assert_eq!(
-            cfg.tokens[0].token_hash.unwrap(),
-            sha256_bytes(b"secret")
-        );
+        assert_eq!(cfg.tokens[0].token_hash.unwrap(), sha256_bytes(b"secret"));
     }
 
     #[test]
@@ -754,13 +750,15 @@ tokens:
                 "    match: \"deepseek-flash\"\n    provider: deepseek\n    upstream_model: \"deepseek-flash\"",
                 "    match: \"deepseek-flash\"\n    provider: deepseek\n    upstream_model: \"deepseek-flash\"\n    fallbacks: [opencode-go-deepseek]",
             );
-        assert!(Config::parse_with_env(&bad, |k| match k {
-            "OPENCODE_API_KEY" | "OPENROUTER_API_KEY" | "DEEPSEEK_API_KEY" | "TOKEN_PI" => {
-                Some("x".into())
-            }
-            _ => None,
-        })
-        .is_err());
+        assert!(
+            Config::parse_with_env(&bad, |k| match k {
+                "OPENCODE_API_KEY" | "OPENROUTER_API_KEY" | "DEEPSEEK_API_KEY" | "TOKEN_PI" => {
+                    Some("x".into())
+                }
+                _ => None,
+            })
+            .is_err()
+        );
 
         // missing env secret
         let res = Config::parse_with_env(YAML, |_| None);
@@ -768,12 +766,14 @@ tokens:
 
         // unknown allowed route pattern
         let bad = YAML.replace("\"deepseek-direct\"]", "\"nope-*\"]");
-        assert!(Config::parse_with_env(&bad, |k| match k {
-            "OPENCODE_API_KEY" | "OPENROUTER_API_KEY" | "DEEPSEEK_API_KEY" | "TOKEN_PI" => {
-                Some("x".into())
-            }
-            _ => None,
-        })
-        .is_err());
+        assert!(
+            Config::parse_with_env(&bad, |k| match k {
+                "OPENCODE_API_KEY" | "OPENROUTER_API_KEY" | "DEEPSEEK_API_KEY" | "TOKEN_PI" => {
+                    Some("x".into())
+                }
+                _ => None,
+            })
+            .is_err()
+        );
     }
 }

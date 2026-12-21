@@ -3,7 +3,11 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(name = "llmgate", version, about = "Lightweight self-hosted LLM gateway")]
+#[command(
+    name = "llmgate",
+    version,
+    about = "Lightweight self-hosted LLM gateway"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
