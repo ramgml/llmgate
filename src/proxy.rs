@@ -522,8 +522,8 @@ async fn handle_proxy(
                 }
             };
 
-        let request = state
-            .http
+        let client = state.http();
+        let request = client
             .post(&url)
             .headers(request_headers)
             .body(body_bytes);
