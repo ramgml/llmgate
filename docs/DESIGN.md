@@ -167,3 +167,51 @@ hashed at load. Token fields: `id`, `name`, `enabled`, `expires_at`,
   RPM/concurrency 429, budget 429, fallback on 5xx/connect before bytes, no fallback
   after stream started, usage row recorded, `/v1/models` filtered by token.
 - Live smoke on hermes-orenda against real OpenCode Go / OpenRouter models via new port.
+
+## Hardening addendum (after independent review)
+
+- **Budgets (B1):** admission is atomic through the SQLite writer thread.
+  `Db::admit(AdmissionRequest) -> Result<i64, AdmitError>` runs `BEGIN IMMEDIATE`,
+  removes stale `in_progress` rows older than 2h, sums finalized usage for the
+  UTC month plus active reservations (`finalized=0` rows use `reserved_tokens`/
+  `reserved_usd`), rejects with `AdmitError::Budget` if either budget would be
+  exceeded (generic message: `monthly budget exceeded`), and otherwise inserts one
+  `in_progress` row with reservation, returning its row id. DB errors / queue
+  failure => `AdmitError::Unavailable` and the proxy returns 503 (fail closed).
+  `Db::finalize(row_id, UsageFinalize)` updates that row with actual usage/outcome
+  and clears the reservation; never silently drops updates (bounded `send().await`
+  / spawned task). Reservation estimated in proxy: input tokens = body bytes / 4
+  (min 1), output tokens = request `max_tokens`/`max_completion_tokens` if present
+  else `detach min(route.max_output_tokens, 16384)`; reserve cost from route costs
+  when present; token reservation = input_est + output_est. Rejected requests
+  (no upstream attempt) keep using `insert_usage` (finalized row, no reservation).
+- **Response/parser memory (B2):** `limits.max_response_bytes` default 64 MiB;
+  stream wrapper counts bytes, aborts upstream and records outcome `error`
+  category `response_too_large` when exceeded. SSE/JSON parser buffers are
+  bounded (event/line buffer 1 MiB, JSON raw retention 8 MiB); beyond the bound
+  parsing is skipped, bytes still pass through, usage stays unknown.
+- **Error redaction (B3/M7):** client-facing errors use generic messages/codes:
+  `route_not_allowed` ("route not allowed for this token"), `unsupported_endpoint`,
+  `budget_exceeded` ("monthly budget exceeded"), `upstream_unavailable`
+  ("upstream request failed"), `response_too_large`. Never include token ids,
+  provider ids, route ids, config URLs, reqwest error text, or provider error
+  bodies. Log details with request id (`llmgate request_id=...`), never secrets/
+  bodies. `usage.error` stores only a short fixed category (`upstream_error`,
+  `upstream_timeout`, `upstream_unavailable`, `stream_incomplete`,
+  `stream_parse_error`, `response_too_large`, `client_disconnect`,
+  `rate_limited`, `budget_exceeded`, `route_not_allowed`, ...), never upstream text.
+- **2xx error envelopes (M6):** if the parser saw an error object/event, outcome is
+  `error` even for HTTP 2xx; otherwise incomplete only for transport/terminal errors.
+- **Config validation (M1–M4):** provider `base_url` rejects userinfo/query/
+  fragment/`..`; provider headers reject hop-by-hop/host/content-length/cookie/
+  auth/proxy headers and any name/value containing `llmgate`/`litellm`/`llmproxy`/
+  `llm-proxy`; `x-opencode-session` must be exactly `{session_id}`;
+  `requires_session: true` makes it mandatory (set for opencode-go). Timeouts must
+  be 1..=86400. On SIGHUP, if `connect_timeout_secs` changes, server rebuilds the
+  reqwest client and calls `state.replace_http(client)`; proxy uses `state.http()`.
+- **Limits reload (M5):** LimitTracker uses counted active requests (mutex-protected
+  counters + Arc-shared state in LimitGuard) instead of swapping semaphores, so a
+  lowered limit applies immediately while in-flight requests still count; zero
+  entries are removed when their count returns to zero.
+- **CLI/report:** `llmgate usage` ignores or separately reports `in_progress` rows;
+  budget sums include active reservations only in admission checks.

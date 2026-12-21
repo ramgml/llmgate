@@ -12,6 +12,8 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 pub const MAX_BODY_DEFAULT: usize = 32 * 1024 * 1024;
+pub const MAX_RESPONSE_DEFAULT: usize = 64 * 1024 * 1024;
+pub const MAX_TIMEOUT_SECS: u64 = 86_400;
 
 fn default_version() -> u32 {
     1
@@ -21,6 +23,9 @@ fn default_true() -> bool {
 }
 fn default_max_body() -> usize {
     MAX_BODY_DEFAULT
+}
+fn default_max_response() -> usize {
+    MAX_RESPONSE_DEFAULT
 }
 fn default_global_concurrency() -> u32 {
     64
@@ -60,6 +65,8 @@ fn default_database() -> String {
 pub struct LimitsConfig {
     #[serde(default = "default_max_body")]
     pub max_request_bytes: usize,
+    #[serde(default = "default_max_response")]
+    pub max_response_bytes: usize,
     #[serde(default = "default_max_response_secs")]
     pub max_response_secs: u64,
     #[serde(default = "default_connect_timeout_secs")]
@@ -89,6 +96,7 @@ impl Default for LimitsConfig {
     fn default() -> Self {
         Self {
             max_request_bytes: default_max_body(),
+            max_response_bytes: default_max_response(),
             max_response_secs: default_max_response_secs(),
             connect_timeout_secs: default_connect_timeout_secs(),
             upstream_idle_timeout_secs: default_idle_timeout_secs(),
@@ -145,6 +153,10 @@ pub struct ProviderConfig {
     pub timeout_secs: Option<u64>,
     #[serde(default)]
     pub idle_timeout_secs: Option<u64>,
+    /// If true, the `x-opencode-session` header is mandatory and must be
+    /// exactly the `{session_id}` template (stable `ses_...` per token).
+    #[serde(default)]
+    pub requires_session: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -318,8 +330,21 @@ impl Config {
         if self.limits.max_request_bytes == 0 {
             bail!("limits.max_request_bytes must be > 0");
         }
+        if self.limits.max_response_bytes == 0 {
+            bail!("limits.max_response_bytes must be > 0");
+        }
         if self.limits.global_max_concurrent == 0 {
             bail!("limits.global_max_concurrent must be > 0");
+        }
+        for (name, value) in [
+            ("max_response_secs", self.limits.max_response_secs),
+            ("connect_timeout_secs", self.limits.connect_timeout_secs),
+            ("upstream_idle_timeout_secs", self.limits.upstream_idle_timeout_secs),
+            ("provider_timeout_secs", self.limits.provider_timeout_secs),
+        ] {
+            if value == 0 || value > MAX_TIMEOUT_SECS {
+                bail!("limits.{name} must be in 1..={MAX_TIMEOUT_SECS}");
+            }
         }
 
         let mut provider_ids = HashSet::new();
@@ -335,6 +360,15 @@ impl Config {
             if url.scheme() != "http" && url.scheme() != "https" {
                 bail!("provider '{}' base_url must be http(s)", p.id);
             }
+            if !url.username().is_empty() || url.password().is_some() {
+                bail!("provider '{}' base_url must not contain userinfo", p.id);
+            }
+            if url.query().is_some() || url.fragment().is_some() {
+                bail!("provider '{}' base_url must not contain query or fragment", p.id);
+            }
+            if url.path().contains("..") {
+                bail!("provider '{}' base_url path must not contain '..'", p.id);
+            }
             if p.auth != AuthScheme::None && p.api_key.as_deref().unwrap_or("").is_empty() {
                 bail!(
                     "provider '{}' uses auth {:?} but api_key is empty",
@@ -342,6 +376,17 @@ impl Config {
                     p.auth
                 );
             }
+            for (name, value) in [
+                ("timeout_secs", p.timeout_secs),
+                ("idle_timeout_secs", p.idle_timeout_secs),
+            ] {
+                if let Some(v) = value
+                    && (v == 0 || v > MAX_TIMEOUT_SECS)
+                {
+                    bail!("provider '{}' {name} must be in 1..={MAX_TIMEOUT_SECS}", p.id);
+                }
+            }
+            validate_provider_headers(p)?;
         }
 
         let mut exact_matches = HashSet::new();
@@ -546,6 +591,72 @@ impl Config {
     }
 }
 
+fn validate_provider_headers(p: &ProviderConfig) -> Result<()> {
+    const FORBIDDEN_HEADERS: &[&str] = &[
+        "authorization",
+        "x-api-key",
+        "cookie",
+        "set-cookie",
+        "host",
+        "content-length",
+        "content-type",
+        "transfer-encoding",
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "proxy-connection",
+        "te",
+        "trailer",
+        "upgrade",
+        "forwarded",
+        "via",
+        "x-forwarded-for",
+        "x-forwarded-host",
+        "x-forwarded-proto",
+    ];
+    const IDENTIFYING_SUBSTRINGS: &[&str] = &["llmgate", "litellm", "llmproxy", "llm-proxy"];
+
+    let mut has_session = false;
+    for (name, value) in &p.headers {
+        let lower = name.to_ascii_lowercase();
+        if FORBIDDEN_HEADERS.contains(&lower.as_str()) || lower.starts_with("proxy-") {
+            bail!(
+                "provider '{}' header '{}' is reserved/forbidden",
+                p.id,
+                name
+            );
+        }
+        let value_lower = value.to_ascii_lowercase();
+        if IDENTIFYING_SUBSTRINGS
+            .iter()
+            .any(|s| lower.contains(s) || value_lower.contains(s))
+        {
+            bail!(
+                "provider '{}' header '{}' must not identify the gateway/proxy",
+                p.id,
+                name
+            );
+        }
+        if lower == "x-opencode-session" {
+            if value != "{session_id}" {
+                bail!(
+                    "provider '{}' x-opencode-session must be exactly '{{session_id}}'",
+                    p.id
+                );
+            }
+            has_session = true;
+        }
+    }
+    if p.requires_session && !has_session {
+        bail!(
+            "provider '{}' requires_session=true but has no x-opencode-session: '{{session_id}}' header",
+            p.id
+        );
+    }
+    Ok(())
+}
+
 pub fn parse_route_match(pattern: &str) -> Result<RouteMatch> {
     if pattern.is_empty() {
         bail!("empty match");
@@ -627,8 +738,10 @@ providers:
   - id: opencode-go
     base_url: https://opencode.ai/inference/go/openai/v1
     api_key: "env:OPENCODE_API_KEY"
+    requires_session: true
     headers:
-      x-opencode-session: "llmgate"
+      x-opencode-session: "{session_id}"
+      User-Agent: "opencode/2.5.1"
   - id: openrouter
     base_url: https://openrouter.ai/api/v1
     api_key: "env:OPENROUTER_API_KEY"

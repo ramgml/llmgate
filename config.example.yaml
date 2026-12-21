@@ -7,6 +7,7 @@ database: "/var/lib/llmgate/usage.sqlite"
 
 limits:
   max_request_bytes: 33554432        # 32 MiB (multimodal/base64)
+  max_response_bytes: 67108864       # 64 MiB upstream response cap
   max_response_secs: 600
   connect_timeout_secs: 10
   upstream_idle_timeout_secs: 120
@@ -21,6 +22,7 @@ providers:
     base_url: "https://opencode.ai/inference/go/openai/v1"
     api_key: "env:OPENCODE_API_KEY"
     auth: bearer
+    requires_session: true
     headers:
       # Stable per-token session id (ses_<32 hex>) and OpenCode-like UA: providers see
       # an ordinary OpenCode/Go client, not a proxy. Configurable per provider.
