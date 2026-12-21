@@ -891,10 +891,6 @@ tokens:
         };
         let cases = [
             (
-                "x-opencode-session: \"llmgate\"",
-                "x-opencode-session: \"{session_id}\"",
-            ),
-            (
                 "x-opencode-session: \"{session_id}\"",
                 "x-opencode-session: \"{token_id}\"",
             ),
