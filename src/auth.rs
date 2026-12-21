@@ -45,23 +45,19 @@ impl AuthError {
 
 /// Extract token from `Authorization: Bearer <token>` or `x-api-key: <token>`.
 pub fn extract_token(headers: &HeaderMap) -> Option<String> {
-    if let Some(v) = headers.get(axum::http::header::AUTHORIZATION) {
-        if let Ok(s) = v.to_str() {
-            if let Some(rest) = s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")) {
-                let t = rest.trim();
-                if !t.is_empty() {
-                    return Some(t.to_string());
-                }
-            }
-        }
+    if let Some(v) = headers.get(axum::http::header::AUTHORIZATION)
+        && let Ok(s) = v.to_str()
+        && let Some((scheme, rest)) = s.trim().split_once(' ')
+        && scheme.eq_ignore_ascii_case("bearer")
+        && !rest.trim().is_empty()
+    {
+        return Some(rest.trim().to_string());
     }
-    if let Some(v) = headers.get("x-api-key") {
-        if let Ok(s) = v.to_str() {
-            let t = s.trim();
-            if !t.is_empty() {
-                return Some(t.to_string());
-            }
-        }
+    if let Some(v) = headers.get("x-api-key")
+        && let Ok(s) = v.to_str()
+        && !s.trim().is_empty()
+    {
+        return Some(s.trim().to_string());
     }
     None
 }
@@ -77,20 +73,20 @@ pub fn authenticate(cfg: &Config, headers: &HeaderMap) -> Result<TokenCtx, AuthE
 
     let mut found = None;
     for t in &cfg.tokens {
-        if let Some(hash) = t.token_hash {
-            if bool::from(hash.ct_eq(&digest)) {
-                found = Some(t);
-            }
+        if let Some(hash) = t.token_hash
+            && bool::from(hash.ct_eq(&digest))
+        {
+            found = Some(t);
         }
     }
     let t = found.ok_or(AuthError::Invalid)?;
     if !t.enabled {
         return Err(AuthError::Disabled);
     }
-    if let Some(exp) = t.expires_at {
-        if now >= exp {
-            return Err(AuthError::Expired);
-        }
+    if let Some(exp) = t.expires_at
+        && now >= exp
+    {
+        return Err(AuthError::Expired);
     }
     Ok(TokenCtx {
         id: t.id.clone(),
@@ -141,6 +137,10 @@ tokens:
 
         let mut h = HeaderMap::new();
         h.insert("x-api-key", "tok".parse().unwrap());
+        assert_eq!(authenticate(&cfg, &h).unwrap().id, "u");
+
+        let mut h = HeaderMap::new();
+        h.insert("authorization", "BEARER tok".parse().unwrap());
         assert_eq!(authenticate(&cfg, &h).unwrap().id, "u");
     }
 
