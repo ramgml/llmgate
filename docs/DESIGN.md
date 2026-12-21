@@ -1,7 +1,7 @@
 # llmgate design (v0.1)
 
 Lightweight self-hosted LLM proxy in Rust, replacing LiteLLM for the
-`hermes-orenda` setup. Single binary, no admin UI, OpenAI-compatible ingress,
+`gate` setup. Single binary, no admin UI, OpenAI-compatible ingress,
 multi-token access control, usage accounting in SQLite.
 
 ## Scope (v1)
@@ -147,7 +147,7 @@ hashed at load. Token fields: `id`, `name`, `enabled`, `expires_at`,
 `allowed_routes` (route id exact or trailing `*` prefix), `rpm`, `max_concurrent`,
 `monthly_token_budget`, `monthly_usd_budget`.
 
-## Deployment (hermes-orenda)
+## Deployment (gate)
 
 - Binary `/opt/llmgate/llmgate`, config `/opt/llmgate/config.yaml` (root:llmgate 0640),
   env `/opt/llmgate/env` (0600), data dir `/var/lib/llmgate` owned by service user.
@@ -167,7 +167,7 @@ hashed at load. Token fields: `id`, `name`, `enabled`, `expires_at`,
   fields/multimodal parts, SSE streaming byte-for-byte, auth 401, route allowlist 403,
   RPM/concurrency 429, budget 429, fallback on 5xx/connect before bytes, no fallback
   after stream started, usage row recorded, `/v1/models` filtered by token.
-- Live smoke on hermes-orenda against real OpenCode Go / OpenRouter models via new port.
+- Live smoke on gate against real OpenCode Go / OpenRouter models via new port.
 
 ## Hardening addendum (after independent review)
 

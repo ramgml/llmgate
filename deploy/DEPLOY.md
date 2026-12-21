@@ -1,4 +1,4 @@
-# Deploy to hermes-orenda (staged cutover from LiteLLM)
+# Deploy to gate (staged cutover from LiteLLM)
 
 Target: `llmgate` on `127.0.0.1:4010`, then Caddy site
 `aero-omni-5659.duckdns.org:9446` switches `127.0.0.1:4000` (LiteLLM) → `127.0.0.1:4010`.
@@ -8,12 +8,12 @@ LiteLLM stays installed and stopped for rollback.
 
 ```sh
 cargo build --release
-scp target/release/llmgate hermes-orenda:/tmp/llmgate.new
+scp target/release/llmgate gate:/tmp/llmgate.new
 ```
 
 ## 2. Server layout
 
-On `hermes-orenda` (root):
+On `gate` (root):
 
 ```sh
 useradd --system --home-dir /var/lib/llmgate --shell /usr/sbin/nologin llmgate

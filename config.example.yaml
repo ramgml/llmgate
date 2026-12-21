@@ -1,4 +1,4 @@
-# llmgate example configuration (mirrors the current LiteLLM setup on hermes-orenda).
+# llmgate example configuration (mirrors the current LiteLLM setup on gate).
 # Secrets use `env:VAR` references; client tokens can be literal/env (hashed on load)
 # or `token_sha256` (64 hex chars, use `llmgate hash-token`).
 version: 1

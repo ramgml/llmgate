@@ -1,7 +1,7 @@
 # llmgate
 
 Lightweight self-hosted LLM gateway in Rust — a small replacement for LiteLLM on
-`hermes-orenda`: OpenAI-compatible ingress, OpenCode Go / OpenRouter / direct
+`gate`: OpenAI-compatible ingress, OpenCode Go / OpenRouter / direct
 provider routing, multi-token access control, limits and SQLite usage accounting.
 No admin UI; everything is configured in YAML and reloaded with `SIGHUP`.
 
