@@ -1,17 +1,24 @@
 //! SQLite usage accounting and budget checks.
 //! OWNER: control worker.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Context;
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
-use rusqlite::{Connection, params};
-use tokio::sync::mpsc;
+use rusqlite::{Connection, TransactionBehavior, params};
+use tokio::sync::{mpsc, oneshot};
 
 const WRITE_QUEUE_CAPACITY: usize = 1024;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+const INSERT_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+const ADMIT_TIMEOUT: Duration = Duration::from_secs(10);
+const HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
+const STALE_IN_PROGRESS_MS: i64 = 2 * 60 * 60 * 1000;
+const BUDGET_EXCEEDED_MESSAGE: &str = "monthly budget exceeded";
+const DB_UNAVAILABLE_MESSAGE: &str = "database unavailable";
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS usage (
@@ -32,7 +39,10 @@ CREATE TABLE IF NOT EXISTS usage (
     cache_read_tokens INTEGER,
     cost_usd REAL,
     duration_ms INTEGER,
-    error TEXT
+    error TEXT,
+    reserved_tokens INTEGER NOT NULL DEFAULT 0,
+    reserved_usd REAL NOT NULL DEFAULT 0.0,
+    finalized INTEGER NOT NULL DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS idx_usage_token_started ON usage (token_id, started_at);
 CREATE INDEX IF NOT EXISTS idx_usage_started ON usage (started_at);
@@ -46,8 +56,17 @@ pub struct Db {
 
 enum WriteMsg {
     Insert(Box<NewUsage>),
+    Admit {
+        req: Box<AdmissionRequest>,
+        ack: oneshot::Sender<Result<i64, AdmitError>>,
+    },
+    Finalize {
+        row_id: i64,
+        upd: Box<UsageFinalize>,
+        ack: oneshot::Sender<Result<(), String>>,
+    },
     #[cfg(test)]
-    Flush(tokio::sync::oneshot::Sender<()>),
+    Flush(oneshot::Sender<()>),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -72,6 +91,36 @@ pub struct NewUsage {
     pub error: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Reservation {
+    pub tokens: u64,
+    pub usd: f64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AdmissionRequest {
+    pub rec: NewUsage,
+    pub token_budget: Option<u64>,
+    pub usd_budget: Option<f64>,
+    pub reserve: Reservation,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct UsageFinalize {
+    pub finished_at_ms: i64,
+    pub route_id: Option<String>,
+    pub upstream_model: Option<String>,
+    pub provider: Option<String>,
+    pub status: Option<u16>,
+    pub outcome: String,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+    pub cost_usd: Option<f64>,
+    pub duration_ms: Option<i64>,
+    pub error: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 pub struct BudgetExceeded {
     pub message: String,
@@ -79,11 +128,28 @@ pub struct BudgetExceeded {
 
 impl std::fmt::Display for BudgetExceeded {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
+        f.write_str(BUDGET_EXCEEDED_MESSAGE)
     }
 }
 
 impl std::error::Error for BudgetExceeded {}
+
+#[derive(Clone, Debug)]
+pub enum AdmitError {
+    Budget(BudgetExceeded),
+    Unavailable(String),
+}
+
+impl std::fmt::Display for AdmitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AdmitError::Budget(err) => write!(f, "{err}"),
+            AdmitError::Unavailable(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for AdmitError {}
 
 impl Db {
     pub async fn open(path: &Path) -> anyhow::Result<Db> {
@@ -123,9 +189,8 @@ impl Db {
         writer_conn
             .execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")
             .context("configuring SQLite WAL mode")?;
-        writer_conn
-            .execute_batch(SCHEMA_SQL)
-            .context("initializing usage schema")?;
+        initialize_schema(&writer_conn)
+            .with_context(|| format!("initializing usage schema in {}", path.display()))?;
 
         let read_conn = Connection::open(path)
             .with_context(|| format!("opening SQLite read connection {}", path.display()))?;
@@ -148,7 +213,25 @@ impl Db {
         })
     }
 
+    /// Cheap database readiness check (`SELECT 1` via the read connection).
+    /// Returns `false` on any SQLite error or timeout.
+    pub async fn health(&self) -> bool {
+        let conn = Arc::clone(&self.read_conn);
+        let query = tokio::task::spawn_blocking(move || -> rusqlite::Result<i64> {
+            let conn = conn.lock().unwrap_or_else(|e| e.into_inner());
+            conn.query_row("SELECT 1", [], |row| row.get(0))
+        });
+        matches!(
+            tokio::time::timeout(HEALTH_TIMEOUT, query).await,
+            Ok(Ok(Ok(1)))
+        )
+    }
+
     /// Checks current UTC month usage for a token against optional budgets.
+    ///
+    /// Legacy read-only (non-reserving) budget check kept for compatibility.
+    /// New admission code should use [`Db::admit`]. Any database error fails
+    /// closed with a generic budget error.
     pub async fn check_monthly_budget(
         &self,
         token_id: &str,
@@ -168,86 +251,165 @@ impl Db {
                 "SELECT COALESCE(SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)), 0),
                         COALESCE(SUM(COALESCE(cost_usd, 0.0)), 0.0)
                  FROM usage
-                 WHERE token_id = ?1 AND started_at >= ?2 AND started_at < ?3",
+                 WHERE token_id = ?1 AND started_at >= ?2 AND started_at < ?3
+                   AND finalized = 1",
                 params![token, start_ms, end_ms],
                 |row| Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?)),
             )
         })
         .await;
 
-        let (tokens_used, usd_used) = match query {
+        let (used_tokens, used_usd) = match query {
             Ok(Ok(values)) => values,
             Ok(Err(err)) => {
                 tracing::warn!(
                     error = %err,
                     token_id = %token_id,
-                    "monthly budget query failed; allowing request"
+                    "monthly budget query failed; failing closed"
                 );
-                return Ok(());
+                return Err(BudgetExceeded {
+                    message: BUDGET_EXCEEDED_MESSAGE.to_string(),
+                });
             }
             Err(err) => {
                 tracing::warn!(
                     error = %err,
                     token_id = %token_id,
-                    "monthly budget query task failed; allowing request"
+                    "monthly budget query task failed; failing closed"
                 );
-                return Ok(());
+                return Err(BudgetExceeded {
+                    message: BUDGET_EXCEEDED_MESSAGE.to_string(),
+                });
             }
         };
-        let tokens_used = tokens_used.max(0) as u64;
-        let usd_used = if usd_used.is_finite() {
-            usd_used.max(0.0)
-        } else {
-            0.0
-        };
 
-        let mut reasons = Vec::new();
-        if let Some(limit) = monthly_token_budget
-            && tokens_used >= limit
-        {
-            reasons.push(format!(
-                "monthly token budget exceeded for token '{token_id}': used {tokens_used} of {limit} tokens"
-            ));
+        let mut exceeded = false;
+        if let Some(limit) = monthly_token_budget {
+            let used = u128::try_from(used_tokens.max(0)).unwrap_or(0);
+            if used > u128::from(limit) {
+                exceeded = true;
+            }
         }
         if let Some(limit) = monthly_usd_budget
-            && usd_used >= limit
+            && (used_usd > limit || used_usd.is_nan())
         {
-            reasons.push(format!(
-                "monthly USD budget exceeded for token '{token_id}': used ${usd_used:.4} of ${limit:.4}"
-            ));
+            exceeded = true;
         }
-        if reasons.is_empty() {
-            Ok(())
-        } else {
+        if exceeded {
             Err(BudgetExceeded {
-                message: reasons.join("; "),
+                message: BUDGET_EXCEEDED_MESSAGE.to_string(),
             })
+        } else {
+            Ok(())
         }
     }
 
-    /// Best-effort insert; must never panic on DB errors (log and continue).
-    pub async fn insert_usage(&self, rec: NewUsage) {
-        match self.tx.try_send(WriteMsg::Insert(Box::new(rec))) {
-            Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                tracing::warn!("usage write queue full; dropping usage record");
+    /// Atomically checks monthly budgets, reserves estimated usage, and inserts
+    /// an `in_progress` row through the SQLite writer thread.
+    ///
+    /// Budgets reject only when `used + reservation > limit`; equality is
+    /// allowed. Any database, queue, or timeout failure fails closed with
+    /// [`AdmitError::Unavailable`].
+    pub async fn admit(&self, req: AdmissionRequest) -> Result<i64, AdmitError> {
+        let (ack_tx, ack_rx) = oneshot::channel();
+        let msg = WriteMsg::Admit {
+            req: Box::new(req),
+            ack: ack_tx,
+        };
+        let result = tokio::time::timeout(ADMIT_TIMEOUT, async {
+            self.tx.send(msg).await.map_err(|_| ())?;
+            ack_rx.await.map_err(|_| ())
+        })
+        .await;
+        match result {
+            Ok(Ok(inner)) => inner,
+            Ok(Err(())) => {
+                tracing::error!("usage admission queue failed; failing closed");
+                Err(AdmitError::Unavailable(DB_UNAVAILABLE_MESSAGE.to_string()))
             }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
+            Err(_) => {
+                tracing::error!("usage admission timed out; failing closed");
+                Err(AdmitError::Unavailable(DB_UNAVAILABLE_MESSAGE.to_string()))
+            }
+        }
+    }
+
+    /// Applies final usage fields to an admitted row and clears its reservation.
+    ///
+    /// Uses the bounded writer channel with `send().await` (waits for capacity
+    /// rather than dropping on a full queue), then waits for the writer thread
+    /// to apply the update. Queue closure or writer failure is logged; this
+    /// method never panics.
+    pub async fn finalize(&self, row_id: i64, upd: UsageFinalize) {
+        let (ack_tx, ack_rx) = oneshot::channel();
+        let msg = WriteMsg::Finalize {
+            row_id,
+            upd: Box::new(upd),
+            ack: ack_tx,
+        };
+        if self.tx.send(msg).await.is_err() {
+            tracing::error!(row_id, "usage writer closed; failed to finalize row");
+            return;
+        }
+        match ack_rx.await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                tracing::error!(row_id, error = %err, "usage writer failed to finalize row");
+            }
+            Err(_) => {
+                tracing::error!(row_id, "usage writer dropped finalize acknowledgement");
+            }
+        }
+    }
+
+    /// Best-effort insert of a finalized row (e.g. rejected requests); never
+    /// panics. Waits on the bounded channel with a timeout and logs if the
+    /// record must be dropped.
+    pub async fn insert_usage(&self, rec: NewUsage) {
+        let msg = WriteMsg::Insert(Box::new(rec));
+        match tokio::time::timeout(INSERT_SEND_TIMEOUT, self.tx.send(msg)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
                 tracing::warn!("usage writer closed; dropping usage record");
+            }
+            Err(_) => {
+                tracing::warn!("usage write queue full; dropping usage record after timeout");
             }
         }
     }
 
     #[cfg(test)]
     async fn flush(&self) {
-        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        let (ack_tx, ack_rx) = oneshot::channel();
         if self.tx.send(WriteMsg::Flush(ack_tx)).await.is_ok() {
             let _ = ack_rx.await;
         }
     }
 }
 
-fn writer_loop(conn: Connection, mut rx: mpsc::Receiver<WriteMsg>) {
+fn initialize_schema(conn: &Connection) -> anyhow::Result<()> {
+    conn.execute_batch(SCHEMA_SQL)?;
+    let mut stmt = conn.prepare("PRAGMA table_info(usage)")?;
+    let existing: HashSet<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<HashSet<_>>>()?;
+    drop(stmt);
+    for (name, declaration) in [
+        ("reserved_tokens", "INTEGER NOT NULL DEFAULT 0"),
+        ("reserved_usd", "REAL NOT NULL DEFAULT 0.0"),
+        ("finalized", "INTEGER NOT NULL DEFAULT 1"),
+    ] {
+        if !existing.contains(name) {
+            conn.execute(
+                &format!("ALTER TABLE usage ADD COLUMN {name} {declaration}"),
+                [],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn writer_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteMsg>) {
     while let Some(msg) = rx.blocking_recv() {
         match msg {
             WriteMsg::Insert(rec) => {
@@ -260,6 +422,45 @@ fn writer_loop(conn: Connection, mut rx: mpsc::Receiver<WriteMsg>) {
                     );
                 }
             }
+            WriteMsg::Admit { req, ack } => match admit_in_tx(&mut conn, &req) {
+                Ok(Ok(row_id)) => {
+                    let _ = ack.send(Ok(row_id));
+                }
+                Ok(Err(budget)) => {
+                    tracing::warn!(
+                        token_id = %req.rec.token_id,
+                        "usage admission rejected: monthly budget exceeded"
+                    );
+                    let _ = ack.send(Err(AdmitError::Budget(budget)));
+                }
+                Err(err) => {
+                    tracing::error!(
+                        error = %err,
+                        token_id = %req.rec.token_id,
+                        "usage admission database error; failing closed"
+                    );
+                    let _ = ack.send(Err(AdmitError::Unavailable(
+                        DB_UNAVAILABLE_MESSAGE.to_string(),
+                    )));
+                }
+            },
+            WriteMsg::Finalize { row_id, upd, ack } => match finalize_row(&conn, row_id, &upd) {
+                Ok(0) => {
+                    tracing::warn!(row_id, "usage finalize matched no row");
+                    let _ = ack.send(Ok(()));
+                }
+                Ok(_) => {
+                    let _ = ack.send(Ok(()));
+                }
+                Err(err) => {
+                    tracing::error!(
+                        error = %err,
+                        row_id,
+                        "failed to finalize usage row"
+                    );
+                    let _ = ack.send(Err(DB_UNAVAILABLE_MESSAGE.to_string()));
+                }
+            },
             #[cfg(test)]
             WriteMsg::Flush(ack) => {
                 let _ = ack.send(());
@@ -268,14 +469,140 @@ fn writer_loop(conn: Connection, mut rx: mpsc::Receiver<WriteMsg>) {
     }
 }
 
+fn admit_in_tx(
+    conn: &mut Connection,
+    req: &AdmissionRequest,
+) -> rusqlite::Result<Result<i64, BudgetExceeded>> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let now = Utc::now();
+    let now_ms = now.timestamp_millis();
+    let stale_before = now_ms.saturating_sub(STALE_IN_PROGRESS_MS);
+    tx.execute(
+        "DELETE FROM usage WHERE finalized = 0 AND started_at < ?1",
+        params![stale_before],
+    )?;
+
+    if req.token_budget.is_some() || req.usd_budget.is_some() {
+        let (start_ms, end_ms) = month_bounds_utc(now);
+        let (used_tokens, used_usd): (i64, f64) = tx.query_row(
+            "SELECT COALESCE(SUM(CASE WHEN finalized = 0 THEN reserved_tokens
+                                      ELSE COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)
+                                 END), 0),
+                    COALESCE(SUM(CASE WHEN finalized = 0 THEN reserved_usd
+                                      ELSE COALESCE(cost_usd, 0.0)
+                                 END), 0.0)
+             FROM usage
+             WHERE token_id = ?1 AND started_at >= ?2 AND started_at < ?3",
+            params![req.rec.token_id, start_ms, end_ms],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?)),
+        )?;
+
+        let mut exceeded = false;
+        if let Some(limit) = req.token_budget {
+            let used = u128::try_from(used_tokens.max(0)).unwrap_or(0);
+            if used + u128::from(req.reserve.tokens) > u128::from(limit) {
+                exceeded = true;
+            }
+        }
+        if let Some(limit) = req.usd_budget {
+            let total_usd = used_usd + req.reserve.usd;
+            if total_usd > limit || total_usd.is_nan() {
+                exceeded = true;
+            }
+        }
+        if exceeded {
+            return Ok(Err(BudgetExceeded {
+                message: BUDGET_EXCEEDED_MESSAGE.to_string(),
+            }));
+        }
+    }
+
+    let rec = &req.rec;
+    tx.execute(
+        "INSERT INTO usage (
+            started_at, finished_at, token_id, route_id, requested_model,
+            upstream_model, provider, endpoint, status, stream, outcome,
+            input_tokens, output_tokens, cache_read_tokens, cost_usd,
+            duration_ms, error, reserved_tokens, reserved_usd, finalized
+         ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'in_progress',
+            ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, 0
+         )",
+        params![
+            rec.started_at_ms,
+            rec.finished_at_ms,
+            rec.token_id,
+            rec.route_id,
+            rec.requested_model,
+            rec.upstream_model,
+            rec.provider,
+            rec.endpoint,
+            rec.status.map(i64::from),
+            if rec.stream { 1_i64 } else { 0_i64 },
+            rec.input_tokens.map(u64_to_i64),
+            rec.output_tokens.map(u64_to_i64),
+            rec.cache_read_tokens.map(u64_to_i64),
+            rec.cost_usd,
+            rec.duration_ms,
+            rec.error,
+            u64_to_i64(req.reserve.tokens),
+            req.reserve.usd,
+        ],
+    )?;
+    let row_id = tx.last_insert_rowid();
+    tx.commit()?;
+    Ok(Ok(row_id))
+}
+
+fn finalize_row(conn: &Connection, row_id: i64, upd: &UsageFinalize) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE usage SET
+            finished_at = ?1,
+            route_id = COALESCE(?2, route_id),
+            upstream_model = COALESCE(?3, upstream_model),
+            provider = COALESCE(?4, provider),
+            status = ?5,
+            stream = stream,
+            outcome = ?6,
+            input_tokens = ?7,
+            output_tokens = ?8,
+            cache_read_tokens = ?9,
+            cost_usd = ?10,
+            duration_ms = ?11,
+            error = ?12,
+            reserved_tokens = 0,
+            reserved_usd = 0,
+            finalized = 1
+         WHERE id = ?13",
+        params![
+            upd.finished_at_ms,
+            upd.route_id,
+            upd.upstream_model,
+            upd.provider,
+            upd.status.map(i64::from),
+            upd.outcome,
+            upd.input_tokens.map(u64_to_i64),
+            upd.output_tokens.map(u64_to_i64),
+            upd.cache_read_tokens.map(u64_to_i64),
+            upd.cost_usd,
+            upd.duration_ms,
+            upd.error,
+            row_id,
+        ],
+    )
+}
+
 fn insert_row(conn: &Connection, rec: &NewUsage) -> rusqlite::Result<()> {
     conn.execute(
         "INSERT INTO usage (
             started_at, finished_at, token_id, route_id, requested_model,
             upstream_model, provider, endpoint, status, stream, outcome,
             input_tokens, output_tokens, cache_read_tokens, cost_usd,
-            duration_ms, error
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+            duration_ms, error, reserved_tokens, reserved_usd, finalized
+         ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
+            ?12, ?13, ?14, ?15, ?16, ?17, 0, 0.0, 1
+         )",
         params![
             rec.started_at_ms,
             rec.finished_at_ms,
@@ -366,6 +693,23 @@ mod tests {
         }
     }
 
+    struct FinalizedRow {
+        finalized: i64,
+        outcome: String,
+        reserved_tokens: i64,
+        reserved_usd: f64,
+        input: i64,
+        output: i64,
+        cache: i64,
+        cost: f64,
+        finished_at: i64,
+        duration: i64,
+        route: String,
+        provider: String,
+        upstream: String,
+        status: i64,
+    }
+
     fn sample_usage(
         token_id: &str,
         model: &str,
@@ -395,6 +739,33 @@ mod tests {
         }
     }
 
+    fn admission_request(
+        token_id: &str,
+        model: &str,
+        started_at_ms: i64,
+        reserve: Reservation,
+        token_budget: Option<u64>,
+        usd_budget: Option<f64>,
+    ) -> AdmissionRequest {
+        AdmissionRequest {
+            rec: NewUsage {
+                started_at_ms,
+                token_id: token_id.to_string(),
+                route_id: Some("route-1".to_string()),
+                requested_model: model.to_string(),
+                upstream_model: Some("upstream-model".to_string()),
+                provider: Some("provider-1".to_string()),
+                endpoint: "/v1/chat/completions".to_string(),
+                stream: true,
+                outcome: "in_progress".to_string(),
+                ..Default::default()
+            },
+            token_budget,
+            usd_budget,
+            reserve,
+        }
+    }
+
     #[test]
     fn db_is_send_sync_clone() {
         fn assert_traits<T: Send + Sync + Clone + 'static>() {}
@@ -402,12 +773,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn opens_creates_schema_and_permissions() {
+    async fn opens_creates_schema_permissions_and_health() {
         let tmp = TempDir::new("schema");
         let db_path = tmp.path.join("nested").join("usage.sqlite");
         let db = Db::open(&db_path).await.expect("open db");
 
         assert!(db_path.exists());
+        assert!(db.health().await);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -454,6 +826,9 @@ mod tests {
                 "cost_usd",
                 "duration_ms",
                 "error",
+                "reserved_tokens",
+                "reserved_usd",
+                "finalized",
             ]
         );
 
@@ -478,7 +853,94 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn records_usage_and_checks_monthly_budgets() {
+    async fn migrates_existing_database_without_new_columns() {
+        let tmp = TempDir::new("migrate");
+        let db_path = tmp.file();
+        {
+            let conn = SqlConnection::open(&db_path).expect("open old db");
+            conn.execute_batch(
+                "CREATE TABLE usage (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    started_at INTEGER NOT NULL,
+                    finished_at INTEGER,
+                    token_id TEXT NOT NULL,
+                    route_id TEXT,
+                    requested_model TEXT NOT NULL,
+                    upstream_model TEXT,
+                    provider TEXT,
+                    endpoint TEXT NOT NULL,
+                    status INTEGER,
+                    stream INTEGER NOT NULL DEFAULT 0,
+                    outcome TEXT NOT NULL,
+                    input_tokens INTEGER,
+                    output_tokens INTEGER,
+                    cache_read_tokens INTEGER,
+                    cost_usd REAL,
+                    duration_ms INTEGER,
+                    error TEXT
+                );
+                INSERT INTO usage (started_at, token_id, requested_model, endpoint, outcome,
+                                   input_tokens, output_tokens, cost_usd)
+                VALUES (1000, 'old', 'model', '/v1/chat/completions', 'ok', 10, 5, 0.01);",
+            )
+            .expect("create old schema");
+        }
+
+        let db = Db::open(&db_path).await.expect("open migrated db");
+        let conn = SqlConnection::open(&db_path).expect("open raw sqlite");
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(usage)")
+            .expect("table_info");
+        let columns: HashSet<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .expect("query columns")
+            .map(|row| row.expect("column name"))
+            .collect();
+        assert!(columns.contains("reserved_tokens"));
+        assert!(columns.contains("reserved_usd"));
+        assert!(columns.contains("finalized"));
+
+        let (reserved_tokens, reserved_usd, finalized): (i64, f64, i64) = conn
+            .query_row(
+                "SELECT reserved_tokens, reserved_usd, finalized FROM usage WHERE token_id = 'old'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("old row migrated defaults");
+        assert_eq!(reserved_tokens, 0);
+        assert_eq!(reserved_usd, 0.0);
+        assert_eq!(finalized, 1);
+
+        // New reserved in-progress rows clean up against the migrated table.
+        let row_id = db
+            .admit(admission_request(
+                "new",
+                "model",
+                Utc::now().timestamp_millis(),
+                Reservation {
+                    tokens: 5,
+                    usd: 0.1,
+                },
+                Some(5),
+                Some(0.1),
+            ))
+            .await
+            .expect("admit after migration");
+        db.finalize(
+            row_id,
+            UsageFinalize {
+                finished_at_ms: Utc::now().timestamp_millis(),
+                outcome: "ok".to_string(),
+                input_tokens: Some(2),
+                output_tokens: Some(1),
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn legacy_insert_usage_and_monthly_budget_window() {
         let tmp = TempDir::new("budget");
         let db = Db::open(&tmp.file()).await.expect("open db");
         let (month_start, month_end) = month_bounds_utc(Utc::now());
@@ -552,7 +1014,7 @@ mod tests {
         assert!(
             db.check_monthly_budget("alice", Some(200), None)
                 .await
-                .is_err()
+                .is_ok()
         );
         assert!(
             db.check_monthly_budget("alice", Some(201), None)
@@ -565,6 +1027,11 @@ mod tests {
                 .is_err()
         );
         assert!(
+            db.check_monthly_budget("alice", None, Some(0.75))
+                .await
+                .is_ok()
+        );
+        assert!(
             db.check_monthly_budget("alice", None, Some(1.0))
                 .await
                 .is_ok()
@@ -575,9 +1042,8 @@ mod tests {
             .check_monthly_budget("alice", Some(100), Some(0.1))
             .await
             .expect_err("both budgets exceeded");
-        let msg = err.message.to_lowercase();
-        assert!(msg.contains("token"));
-        assert!(msg.contains("usd"));
+        assert_eq!(err.to_string(), "monthly budget exceeded");
+        assert_eq!(err.message, "monthly budget exceeded");
 
         assert!(
             db.check_monthly_budget("bob", Some(1_000), None)
@@ -597,7 +1063,7 @@ mod tests {
         );
 
         let conn = SqlConnection::open(tmp.file()).expect("open raw sqlite");
-        let (stream, status, input, output, cache, cost, outcome): (
+        let (stream, status, input, output, cache, cost, outcome, finalized, reserved_tokens): (
             i64,
             i64,
             i64,
@@ -605,10 +1071,12 @@ mod tests {
             i64,
             f64,
             String,
+            i64,
+            i64,
         ) = conn
             .query_row(
                 "SELECT stream, status, input_tokens, output_tokens, cache_read_tokens,
-                        cost_usd, outcome
+                        cost_usd, outcome, finalized, reserved_tokens
                  FROM usage
                  WHERE token_id = 'alice' AND requested_model = 'model-a' AND started_at = ?1",
                 [in_month],
@@ -621,6 +1089,8 @@ mod tests {
                         row.get(4)?,
                         row.get(5)?,
                         row.get(6)?,
+                        row.get(7)?,
+                        row.get(8)?,
                     ))
                 },
             )
@@ -632,6 +1102,376 @@ mod tests {
         assert_eq!(cache, 5);
         assert_eq!(cost, 0.5);
         assert_eq!(outcome, "ok");
+        assert_eq!(finalized, 1);
+        assert_eq!(reserved_tokens, 0);
+    }
+
+    #[tokio::test]
+    async fn admit_finalize_updates_row_and_replaces_reservation_with_actuals() {
+        let tmp = TempDir::new("admit-finalize");
+        let db = Db::open(&tmp.file()).await.expect("open db");
+        let now = Utc::now().timestamp_millis();
+
+        let row_id = db
+            .admit(admission_request(
+                "alice",
+                "model-a",
+                now,
+                Reservation {
+                    tokens: 50,
+                    usd: 0.5,
+                },
+                Some(50),
+                Some(0.5),
+            ))
+            .await
+            .expect("equality with budget is allowed");
+
+        let conn = SqlConnection::open(tmp.file()).expect("open raw sqlite");
+        let (outcome, finalized, reserved_tokens, reserved_usd, route_id, upstream, status): (
+            String,
+            i64,
+            i64,
+            f64,
+            String,
+            String,
+            Option<i64>,
+        ) = conn
+            .query_row(
+                "SELECT outcome, finalized, reserved_tokens, reserved_usd,
+                        route_id, upstream_model, status
+                 FROM usage WHERE id = ?1",
+                [row_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ))
+                },
+            )
+            .expect("in-progress row");
+        assert_eq!(outcome, "in_progress");
+        assert_eq!(finalized, 0);
+        assert_eq!(reserved_tokens, 50);
+        assert_eq!(reserved_usd, 0.5);
+        assert_eq!(route_id, "route-1");
+        assert_eq!(upstream, "upstream-model");
+        assert_eq!(status, None);
+
+        // While reserved, no more budget is available.
+        let budget_err = db
+            .admit(admission_request(
+                "alice",
+                "model-a",
+                now,
+                Reservation {
+                    tokens: 1,
+                    usd: 0.0,
+                },
+                Some(50),
+                Some(0.5),
+            ))
+            .await
+            .expect_err("reservation exhausts budget");
+        assert!(matches!(budget_err, AdmitError::Budget(_)));
+        assert_eq!(budget_err.to_string(), "monthly budget exceeded");
+
+        db.finalize(
+            row_id,
+            UsageFinalize {
+                finished_at_ms: now + 25,
+                route_id: Some("route-final".to_string()),
+                upstream_model: None,
+                provider: Some("provider-final".to_string()),
+                status: Some(200),
+                outcome: "ok".to_string(),
+                input_tokens: Some(30),
+                output_tokens: Some(10),
+                cache_read_tokens: Some(2),
+                cost_usd: Some(0.25),
+                duration_ms: Some(42),
+                error: None,
+            },
+        )
+        .await;
+
+        let finalized_row = conn
+            .query_row(
+                "SELECT finalized, outcome, reserved_tokens, reserved_usd, input_tokens,
+                        output_tokens, cache_read_tokens, cost_usd, finished_at, duration_ms,
+                        route_id, provider, upstream_model, status
+                 FROM usage WHERE id = ?1",
+                [row_id],
+                |row| {
+                    Ok(FinalizedRow {
+                        finalized: row.get(0)?,
+                        outcome: row.get(1)?,
+                        reserved_tokens: row.get(2)?,
+                        reserved_usd: row.get(3)?,
+                        input: row.get(4)?,
+                        output: row.get(5)?,
+                        cache: row.get(6)?,
+                        cost: row.get(7)?,
+                        finished_at: row.get(8)?,
+                        duration: row.get(9)?,
+                        route: row.get(10)?,
+                        provider: row.get(11)?,
+                        upstream: row.get(12)?,
+                        status: row.get(13)?,
+                    })
+                },
+            )
+            .expect("finalized row");
+        assert_eq!(finalized_row.finalized, 1);
+        assert_eq!(finalized_row.outcome, "ok");
+        assert_eq!(finalized_row.reserved_tokens, 0);
+        assert_eq!(finalized_row.reserved_usd, 0.0);
+        assert_eq!(finalized_row.input, 30);
+        assert_eq!(finalized_row.output, 10);
+        assert_eq!(finalized_row.cache, 2);
+        assert_eq!(finalized_row.cost, 0.25);
+        assert_eq!(finalized_row.finished_at, now + 25);
+        assert_eq!(finalized_row.duration, 42);
+        assert_eq!(finalized_row.route, "route-final");
+        assert_eq!(finalized_row.provider, "provider-final");
+        // COALESCE preserves the admitted value when finalize leaves it None.
+        assert_eq!(finalized_row.upstream, "upstream-model");
+        assert_eq!(finalized_row.status, 200);
+
+        // Actual usage is 40 tokens / USD 0.25, so a fresh 10-token / USD 0.25
+        // reservation fits exactly and a larger one is rejected.
+        let row2 = db
+            .admit(admission_request(
+                "alice",
+                "model-a",
+                now,
+                Reservation {
+                    tokens: 10,
+                    usd: 0.25,
+                },
+                Some(50),
+                Some(0.5),
+            ))
+            .await
+            .expect("finalize freed the old reservation");
+        let over = db
+            .admit(admission_request(
+                "alice",
+                "model-a",
+                now,
+                Reservation {
+                    tokens: 1,
+                    usd: 0.0,
+                },
+                Some(50),
+                Some(0.5),
+            ))
+            .await
+            .expect_err("budget now exhausted");
+        assert!(matches!(over, AdmitError::Budget(_)));
+        db.finalize(
+            row2,
+            UsageFinalize {
+                finished_at_ms: now + 30,
+                outcome: "ok".to_string(),
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_admits_are_atomic_and_finalize_frees_reservation() {
+        let tmp = TempDir::new("concurrent");
+        let db = Db::open(&tmp.file()).await.expect("open db");
+        let now = Utc::now().timestamp_millis();
+
+        let mut tasks = Vec::new();
+        for _ in 0..20 {
+            let db = db.clone();
+            tasks.push(tokio::spawn(async move {
+                db.admit(admission_request(
+                    "alice",
+                    "model-a",
+                    now,
+                    Reservation {
+                        tokens: 5,
+                        usd: 0.0,
+                    },
+                    Some(10),
+                    None,
+                ))
+                .await
+            }));
+        }
+
+        let mut successes = Vec::new();
+        let mut budget_rejections = 0;
+        for task in tasks {
+            match task.await.expect("admit task join") {
+                Ok(row_id) => successes.push(row_id),
+                Err(AdmitError::Budget(_)) => budget_rejections += 1,
+                Err(AdmitError::Unavailable(msg)) => panic!("unexpected unavailable: {msg}"),
+            }
+        }
+        assert_eq!(successes.len(), 2);
+        assert_eq!(budget_rejections, 18);
+        assert_ne!(successes[0], successes[1]);
+
+        let conn = SqlConnection::open(tmp.file()).expect("open raw sqlite");
+        let (count, reserved_sum): (i64, i64) = conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(reserved_tokens), 0)
+                 FROM usage WHERE token_id = 'alice' AND finalized = 0",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("in-progress rows");
+        assert_eq!(count, 2);
+        assert_eq!(reserved_sum, 10);
+
+        // Finalize one reserved row with only 2 actual tokens. Used becomes
+        // 2 actual + 5 remaining reservation = 7, leaving room for 3.
+        db.finalize(
+            successes[0],
+            UsageFinalize {
+                finished_at_ms: now + 5,
+                outcome: "ok".to_string(),
+                input_tokens: Some(1),
+                output_tokens: Some(1),
+                cost_usd: Some(0.0),
+                ..Default::default()
+            },
+        )
+        .await;
+        let next = db
+            .admit(admission_request(
+                "alice",
+                "model-a",
+                now,
+                Reservation {
+                    tokens: 3,
+                    usd: 0.0,
+                },
+                Some(10),
+                None,
+            ))
+            .await
+            .expect("finalize released the reservation difference");
+        db.finalize(
+            next,
+            UsageFinalize {
+                finished_at_ms: now + 6,
+                outcome: "ok".to_string(),
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn stale_in_progress_rows_are_removed_on_admission() {
+        let tmp = TempDir::new("stale");
+        let db = Db::open(&tmp.file()).await.expect("open db");
+        let now = Utc::now().timestamp_millis();
+        let stale_start = now - STALE_IN_PROGRESS_MS - 60_000;
+
+        let stale_id = db
+            .admit(admission_request(
+                "alice",
+                "model-a",
+                stale_start,
+                Reservation {
+                    tokens: 7,
+                    usd: 0.7,
+                },
+                None,
+                None,
+            ))
+            .await
+            .expect("insert stale reservation");
+
+        let fresh_id = db
+            .admit(admission_request(
+                "alice",
+                "model-a",
+                now,
+                Reservation {
+                    tokens: 10,
+                    usd: 0.0,
+                },
+                Some(10),
+                None,
+            ))
+            .await
+            .expect("stale reservation must not count against budget");
+
+        let conn = SqlConnection::open(tmp.file()).expect("open raw sqlite");
+        let stale_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM usage WHERE id = ?1",
+                [stale_id],
+                |row| row.get(0),
+            )
+            .expect("stale row count");
+        assert_eq!(stale_count, 0);
+        let fresh_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM usage WHERE id = ?1 AND finalized = 0",
+                [fresh_id],
+                |row| row.get(0),
+            )
+            .expect("fresh row count");
+        assert_eq!(fresh_count, 1);
+    }
+
+    #[tokio::test]
+    async fn over_budget_admission_inserts_no_row() {
+        let tmp = TempDir::new("reject-no-row");
+        let db = Db::open(&tmp.file()).await.expect("open db");
+        let now = Utc::now().timestamp_millis();
+
+        let token_err = db
+            .admit(admission_request(
+                "alice",
+                "model-a",
+                now,
+                Reservation {
+                    tokens: 6,
+                    usd: 0.0,
+                },
+                Some(5),
+                None,
+            ))
+            .await
+            .expect_err("token reservation over budget");
+        assert!(matches!(token_err, AdmitError::Budget(_)));
+        let usd_err = db
+            .admit(admission_request(
+                "alice",
+                "model-a",
+                now,
+                Reservation {
+                    tokens: 0,
+                    usd: 0.6,
+                },
+                None,
+                Some(0.5),
+            ))
+            .await
+            .expect_err("usd reservation over budget");
+        assert!(matches!(usd_err, AdmitError::Budget(_)));
+
+        let conn = SqlConnection::open(tmp.file()).expect("open raw sqlite");
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM usage", [], |row| row.get(0))
+            .expect("row count");
+        assert_eq!(count, 0);
     }
 
     #[test]

@@ -34,24 +34,27 @@ impl AuthError {
         axum::http::StatusCode::UNAUTHORIZED
     }
     pub fn message(&self) -> &'static str {
-        match self {
-            AuthError::Missing => "missing API token",
-            AuthError::Invalid => "invalid API token",
-            AuthError::Disabled => "API token is disabled",
-            AuthError::Expired => "API token has expired",
-        }
+        "invalid or missing API token"
     }
 }
 
 /// Extract token from `Authorization: Bearer <token>` or `x-api-key: <token>`.
+///
+/// The Authorization header must contain exactly an ASCII-whitespace separated
+/// `Bearer` scheme (case-insensitive) and one token; empty or multiple values
+/// are rejected.
 pub fn extract_token(headers: &HeaderMap) -> Option<String> {
-    if let Some(v) = headers.get(axum::http::header::AUTHORIZATION)
-        && let Ok(s) = v.to_str()
-        && let Some((scheme, rest)) = s.trim().split_once(' ')
-        && scheme.eq_ignore_ascii_case("bearer")
-        && !rest.trim().is_empty()
-    {
-        return Some(rest.trim().to_string());
+    if let Some(v) = headers.get(axum::http::header::AUTHORIZATION) {
+        let Ok(s) = v.to_str() else {
+            return None;
+        };
+        let mut parts = s.split_ascii_whitespace();
+        let scheme = parts.next()?;
+        let token = parts.next()?;
+        if parts.next().is_some() || !scheme.eq_ignore_ascii_case("bearer") {
+            return None;
+        }
+        return Some(token.to_string());
     }
     if let Some(v) = headers.get("x-api-key")
         && let Ok(s) = v.to_str()
@@ -142,6 +145,52 @@ tokens:
         let mut h = HeaderMap::new();
         h.insert("authorization", "BEARER tok".parse().unwrap());
         assert_eq!(authenticate(&cfg, &h).unwrap().id, "u");
+
+        let mut h = HeaderMap::new();
+        h.insert("authorization", "  bearer\t  tok  ".parse().unwrap());
+        assert_eq!(authenticate(&cfg, &h).unwrap().id, "u");
+    }
+
+    #[test]
+    fn rejects_malformed_authorization_values() {
+        let cfg = cfg_with(&format!("token_sha256: \"{}\"", sha256_hex(b"tok")));
+        for value in [
+            "Bearer",
+            "Bearer   ",
+            "Bearer tok extra",
+            "Bearer\ttok\textra",
+            "Basic tok",
+        ] {
+            let mut h = HeaderMap::new();
+            h.insert("authorization", value.parse().unwrap());
+            assert!(
+                authenticate(&cfg, &h).is_err(),
+                "should reject authorization {value:?}"
+            );
+        }
+
+        // A malformed Authorization header does not fall back to x-api-key.
+        let mut h = HeaderMap::new();
+        h.insert("authorization", "Bearer tok extra".parse().unwrap());
+        h.insert("x-api-key", "tok".parse().unwrap());
+        assert!(authenticate(&cfg, &h).is_err());
+
+        let mut h = HeaderMap::new();
+        h.insert("x-api-key", "   ".parse().unwrap());
+        assert!(matches!(authenticate(&cfg, &h), Err(AuthError::Missing)));
+    }
+
+    #[test]
+    fn auth_errors_use_generic_message() {
+        for err in [
+            AuthError::Missing,
+            AuthError::Invalid,
+            AuthError::Disabled,
+            AuthError::Expired,
+        ] {
+            assert_eq!(err.status(), axum::http::StatusCode::UNAUTHORIZED);
+            assert_eq!(err.message(), "invalid or missing API token");
+        }
     }
 
     #[test]
