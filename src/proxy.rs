@@ -543,6 +543,11 @@ async fn handle_proxy(
         }
     };
 
+    // Guard the admitted `in_progress` row: if the handler future is cancelled
+    // (client disconnect before upstream response headers), finalize it instead
+    // of leaving the reservation stuck until stale cleanup.
+    let mut admission_guard = AdmissionGuard::new(state.db.clone(), row_id, base_rec.clone());
+
     let mut rec = base_rec;
     #[derive(Clone, Copy)]
     enum UpstreamFailureKind {
@@ -559,6 +564,10 @@ async fn handle_proxy(
         rec.upstream_model = Some(target.upstream_model.clone());
         rec.provider = Some(target.provider.id.clone());
         rec.status = None;
+        admission_guard.rec.route_id = rec.route_id.clone();
+        admission_guard.rec.upstream_model = rec.upstream_model.clone();
+        admission_guard.rec.provider = rec.provider.clone();
+        admission_guard.rec.status = None;
 
         // Rewrite only `model`; keep every other field untouched.
         let mut attempt_body = value.clone();
@@ -578,6 +587,7 @@ async fn handle_proxy(
 
         let request_id = new_request_id();
         last_request_id = Some(request_id.clone());
+        admission_guard.request_id = Some(request_id.clone());
         let Some(url) = upstream_url(&target.provider.base_url, endpoint.suffix()) else {
             last_failure = Some(UpstreamFailureKind::Unavailable);
             tracing::warn!(
@@ -684,6 +694,7 @@ async fn handle_proxy(
                     request_id,
                     finalized: false,
                 };
+                admission_guard.disarm();
                 return streaming_response(status, &upstream_headers, stream_state);
             }
         }
@@ -719,6 +730,7 @@ async fn handle_proxy(
         error: Some(error_category.to_string()),
     };
     state.db.finalize(row_id, upd).await;
+    admission_guard.disarm();
     openai_error(
         StatusCode::BAD_GATEWAY,
         "upstream_unavailable",
@@ -892,6 +904,65 @@ fn new_request_id() -> String {
 }
 
 type UpstreamStream = std::pin::Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>;
+
+/// Owns an admitted `in_progress` row until responsibility is handed to the
+/// response stream or finalized normally. Dropping it while armed means the
+/// request was cancelled before any response was produced.
+struct AdmissionGuard {
+    db: Db,
+    row_id: i64,
+    rec: NewUsage,
+    request_id: Option<String>,
+    armed: bool,
+}
+
+impl AdmissionGuard {
+    fn new(db: Db, row_id: i64, rec: NewUsage) -> Self {
+        Self {
+            db,
+            row_id,
+            rec,
+            request_id: None,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for AdmissionGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let finished = now_ms();
+        let upd = UsageFinalize {
+            finished_at_ms: finished,
+            route_id: self.rec.route_id.clone(),
+            upstream_model: self.rec.upstream_model.clone(),
+            provider: self.rec.provider.clone(),
+            status: self.rec.status,
+            outcome: "incomplete".to_string(),
+            input_tokens: None,
+            output_tokens: None,
+            cache_read_tokens: None,
+            cost_usd: None,
+            duration_ms: Some((finished - self.rec.started_at_ms).max(0)),
+            error: Some("client_disconnect".to_string()),
+        };
+        if let Some(request_id) = &self.request_id {
+            tracing::warn!(
+                request_id = %request_id,
+                "request cancelled before upstream response headers"
+            );
+        } else {
+            tracing::warn!("request cancelled before upstream response headers");
+        }
+        spawn_finalize(&self.db, self.row_id, upd);
+    }
+}
 
 struct StreamState {
     upstream: Option<UpstreamStream>,

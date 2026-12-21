@@ -358,6 +358,9 @@ impl Config {
             if !provider_ids.insert(p.id.as_str()) {
                 bail!("duplicate provider id '{}'", p.id);
             }
+            if p.base_url.contains("..") {
+                bail!("provider '{}' base_url must not contain '..'", p.id);
+            }
             let url = reqwest::Url::parse(&p.base_url)
                 .with_context(|| format!("provider '{}' has invalid base_url", p.id))?;
             if url.scheme() != "http" && url.scheme() != "https" {
@@ -653,7 +656,7 @@ fn validate_provider_headers(p: &ProviderConfig) -> Result<()> {
             .replace("{request_id}", "0123456789abcdef0123456789abcdef");
         if http::HeaderValue::from_str(&sample).is_err() {
             bail!(
-                "provider '{}' header '{}' has invalid value syntax",
+                "provider '{}' has invalid value for header '{}'",
                 p.id,
                 name
             );

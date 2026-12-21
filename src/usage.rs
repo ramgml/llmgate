@@ -370,14 +370,41 @@ impl UsageParser {
         }
     }
 
-    /// Anthropic `message_start`: input tokens and cache_read_input_tokens.
-    /// Output tokens are intentionally taken from `message_delta` only.
+    /// Anthropic reports `input_tokens` EXCLUDING cache reads/creation, while
+    /// OpenAI `prompt_tokens`/`input_tokens` INCLUDES cached tokens. Normalize
+    /// Anthropic to the inclusive form (input + cache_read + cache_creation) so
+    /// compute_cost can subtract cache_read uniformly and bill cache_creation
+    /// at the regular input rate.
+    fn anthropic_input_total(usage: &Value) -> (Option<u64>, Option<u64>) {
+        let base = usage.get("input_tokens").and_then(Value::as_u64);
+        let cache_read = usage.get("cache_read_input_tokens").and_then(Value::as_u64);
+        let cache_creation = usage
+            .get("cache_creation_input_tokens")
+            .and_then(Value::as_u64);
+        let total = base
+            .or_else(|| {
+                if cache_read.is_some() || cache_creation.is_some() {
+                    Some(0)
+                } else {
+                    None
+                }
+            })
+            .map(|b| {
+                b.saturating_add(cache_read.unwrap_or(0))
+                    .saturating_add(cache_creation.unwrap_or(0))
+            });
+        (total, cache_read)
+    }
+
+    /// Anthropic `message_start`: input tokens (inclusive of cache) and
+    /// cache_read_input_tokens. Output tokens are taken from `message_delta`.
     fn apply_anthropic_start_usage(&mut self, usage: &Value) {
-        if let Some(n) = usage.get("input_tokens").and_then(Value::as_u64) {
-            self.input_tokens = Some(n);
+        let (total, cache_read) = Self::anthropic_input_total(usage);
+        if total.is_some() {
+            self.input_tokens = total;
         }
-        if let Some(n) = usage.get("cache_read_input_tokens").and_then(Value::as_u64) {
-            self.cache_read_tokens = Some(n);
+        if cache_read.is_some() {
+            self.cache_read_tokens = cache_read;
         }
     }
 
@@ -387,11 +414,17 @@ impl UsageParser {
         if let Some(n) = usage.get("output_tokens").and_then(Value::as_u64) {
             self.output_tokens = Some(n);
         }
-        if let Some(n) = usage.get("input_tokens").and_then(Value::as_u64) {
-            self.input_tokens = Some(n);
-        }
-        if let Some(n) = usage.get("cache_read_input_tokens").and_then(Value::as_u64) {
-            self.cache_read_tokens = Some(n);
+        let has_input = usage.get("input_tokens").is_some()
+            || usage.get("cache_read_input_tokens").is_some()
+            || usage.get("cache_creation_input_tokens").is_some();
+        if has_input {
+            let (total, cache_read) = Self::anthropic_input_total(usage);
+            if total.is_some() {
+                self.input_tokens = total;
+            }
+            if cache_read.is_some() {
+                self.cache_read_tokens = cache_read;
+            }
         }
     }
 
@@ -399,7 +432,17 @@ impl UsageParser {
         if !usage.is_object() {
             return;
         }
-        if let Some(n) = usage
+        let anthropic_shape = usage.get("cache_read_input_tokens").is_some()
+            || usage.get("cache_creation_input_tokens").is_some();
+        if anthropic_shape && usage.get("prompt_tokens").is_none() {
+            let (total, cache_read) = Self::anthropic_input_total(usage);
+            if total.is_some() {
+                self.input_tokens = total;
+            }
+            if cache_read.is_some() {
+                self.cache_read_tokens = cache_read;
+            }
+        } else if let Some(n) = usage
             .get("prompt_tokens")
             .or_else(|| usage.get("input_tokens"))
             .and_then(Value::as_u64)
@@ -511,7 +554,7 @@ mod tests {
             p.feed(chunk);
         }
         p.finish();
-        assert_eq!(p.input_tokens(), Some(20));
+        assert_eq!(p.input_tokens(), Some(25)); // 20 raw + 5 cache_read (inclusive)
         assert_eq!(p.output_tokens(), Some(30));
         assert_eq!(p.cache_read_tokens(), Some(5));
         assert!(p.is_complete());
@@ -523,7 +566,7 @@ mod tests {
         let mut p = UsageParser::new();
         p.feed(body);
         p.finish();
-        assert_eq!(p.input_tokens(), Some(11));
+        assert_eq!(p.input_tokens(), Some(14)); // 11 raw + 3 cache_read (inclusive)
         assert_eq!(p.output_tokens(), Some(22));
         assert_eq!(p.cache_read_tokens(), Some(3));
         assert!(p.is_complete());

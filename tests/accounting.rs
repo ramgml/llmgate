@@ -1318,17 +1318,18 @@ tokens:
         assert_eq!(row.error, None);
     }
     let non_stream_row = rows.iter().find(|r| r.stream == 0).expect("json row");
-    assert_eq!(non_stream_row.input_tokens, Some(11));
+    // Anthropic input_tokens is normalized inclusive of cache_read (11 + 3 = 14).
+    assert_eq!(non_stream_row.input_tokens, Some(14));
     assert_eq!(non_stream_row.output_tokens, Some(22));
     assert_eq!(non_stream_row.cache_read_tokens, Some(3));
-    // ((11 - 3) * 2.0 + 3 * 1.0 + 22 * 4.0) / 1e6
-    assert!(approx_eq(non_stream_row.cost_usd, 0.000107));
+    // ((14 - 3) * 2.0 + 3 * 1.0 + 22 * 4.0) / 1e6
+    assert!(approx_eq(non_stream_row.cost_usd, 0.000113));
     let stream_row = rows.iter().find(|r| r.stream == 1).expect("sse row");
-    assert_eq!(stream_row.input_tokens, Some(20));
+    assert_eq!(stream_row.input_tokens, Some(25)); // 20 raw + 5 cache_read
     assert_eq!(stream_row.output_tokens, Some(30));
     assert_eq!(stream_row.cache_read_tokens, Some(5));
-    // ((20 - 5) * 2.0 + 5 * 1.0 + 30 * 4.0) / 1e6
-    assert!(approx_eq(stream_row.cost_usd, 0.000155));
+    // ((25 - 5) * 2.0 + 5 * 1.0 + 30 * 4.0) / 1e6
+    assert!(approx_eq(stream_row.cost_usd, 0.000165));
 }
 
 #[tokio::test]
