@@ -251,7 +251,7 @@ tokens:
   - id: under
     token: "{TOKEN_UNDER}"
     allowed_routes: ["main"]
-    monthly_token_budget: 100
+    monthly_token_budget: 10000
   - id: expired
     token: "{TOKEN_EXPIRED}"
     expires_at: 1
@@ -476,9 +476,9 @@ async fn successful_requests_record_exactly_one_ok_usage_row() {
     assert_eq!(row.input_tokens, Some(100));
     assert_eq!(row.output_tokens, Some(50));
     assert_eq!(row.cache_read_tokens, Some(10));
-    // (100 * 1.0 + 50 * 2.0 + 10 * 0.5) / 1e6
+    // ((100 - 10) * 1.0 + 10 * 0.5 + 50 * 2.0) / 1e6
     assert!(
-        approx_eq(row.cost_usd, 0.000205),
+        approx_eq(row.cost_usd, 0.000195),
         "cost: {:?}",
         row.cost_usd
     );
@@ -525,9 +525,9 @@ async fn successful_requests_record_exactly_one_ok_usage_row() {
     assert_eq!(row.input_tokens, Some(40));
     assert_eq!(row.output_tokens, Some(10));
     assert_eq!(row.cache_read_tokens, Some(4));
-    // (40 * 1.0 + 10 * 2.0 + 4 * 0.5) / 1e6
+    // ((40 - 4) * 1.0 + 4 * 0.5 + 10 * 2.0) / 1e6
     assert!(
-        approx_eq(row.cost_usd, 0.000062),
+        approx_eq(row.cost_usd, 0.000058),
         "cost: {:?}",
         row.cost_usd
     );
@@ -588,13 +588,7 @@ async fn upstream_stream_error_records_incomplete_row() {
     assert_eq!(row.input_tokens, None);
     assert_eq!(row.output_tokens, None);
     assert_eq!(row.cost_usd, None);
-    assert!(
-        row.error
-            .as_deref()
-            .is_some_and(|e| e.contains("upstream stream error")),
-        "error: {:?}",
-        row.error
-    );
+    assert_eq!(row.error.as_deref(), Some("stream_incomplete"));
     assert_eq!(capture.lock().unwrap().len(), 1);
 }
 
@@ -642,7 +636,10 @@ async fn client_disconnect_records_incomplete_row() {
     assert!(!first.is_empty());
     drop(stream);
 
-    let rows = wait_for_rows(&app.db_path, Duration::from_secs(5), |rows| rows.len() == 1).await;
+    let rows = wait_for_rows(&app.db_path, Duration::from_secs(5), |rows| {
+        rows.len() == 1 && rows[0].outcome == "incomplete"
+    })
+    .await;
     assert_eq!(rows.len(), 1, "client disconnect row: {rows:?}");
     let row = &rows[0];
     assert_eq!(row.outcome, "incomplete");
@@ -653,7 +650,7 @@ async fn client_disconnect_records_incomplete_row() {
     assert_eq!(row.cost_usd, None);
     assert_eq!(
         row.error.as_deref(),
-        Some("client disconnected"),
+        Some("client_disconnect"),
         "unexpected disconnect error: {:?}",
         row.error
     );
@@ -710,14 +707,7 @@ async fn missing_usage_is_null_and_clean_sse_eof_is_incomplete() {
     assert_eq!(rows[1].input_tokens, None);
     assert_eq!(rows[1].output_tokens, None);
     assert_eq!(rows[1].cost_usd, None);
-    assert!(
-        rows[1]
-            .error
-            .as_deref()
-            .is_some_and(|e| e.contains("without terminal marker")),
-        "error: {:?}",
-        rows[1].error
-    );
+    assert_eq!(rows[1].error.as_deref(), Some("stream_incomplete"));
 }
 
 #[tokio::test]
@@ -764,13 +754,7 @@ async fn rejected_requests_are_recorded_with_status() {
     assert_eq!(row.input_tokens, None);
     assert_eq!(row.output_tokens, None);
     assert_eq!(row.cost_usd, None);
-    assert!(
-        row.error
-            .as_deref()
-            .is_some_and(|e| e.contains("not allowed")),
-        "error: {:?}",
-        row.error
-    );
+    assert_eq!(row.error.as_deref(), Some("route_not_allowed"));
     assert!(
         capture.lock().unwrap().is_empty(),
         "403 never reaches upstream"
@@ -826,13 +810,7 @@ async fn rejected_requests_are_recorded_with_status() {
     assert_eq!(row.requested_model, "go/model-a");
     assert_eq!(row.input_tokens, None);
     assert_eq!(row.output_tokens, None);
-    assert!(
-        row.error
-            .as_deref()
-            .is_some_and(|e| e.contains("rate limit")),
-        "error: {:?}",
-        row.error
-    );
+    assert_eq!(row.error.as_deref(), Some("rate_limited"));
 }
 
 #[tokio::test]
@@ -882,8 +860,10 @@ async fn monthly_budget_exceeded_returns_429_before_upstream_and_is_isolated() {
     assert!(retry_after >= 1);
     let value: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(value["error"]["code"], "budget_exceeded");
-    let message = value["error"]["message"].as_str().unwrap();
-    assert!(message.contains("budget"), "{message}");
+    assert_eq!(
+        value["error"]["message"].as_str().unwrap(),
+        "monthly budget exceeded"
+    );
 
     // USD budget exceeded (0.06 >= 0.05).
     let (status, _, bytes) = post_json(
@@ -897,8 +877,10 @@ async fn monthly_budget_exceeded_returns_429_before_upstream_and_is_isolated() {
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
     let value: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(value["error"]["code"], "budget_exceeded");
-    let message = value["error"]["message"].as_str().unwrap();
-    assert!(message.contains("USD"), "{message}");
+    assert_eq!(
+        value["error"]["message"].as_str().unwrap(),
+        "monthly budget exceeded"
+    );
     assert!(
         capture.lock().unwrap().is_empty(),
         "budget rejection must happen before any upstream call"
@@ -942,7 +924,7 @@ async fn monthly_budget_exceeded_returns_429_before_upstream_and_is_isolated() {
         serde_json::from_slice::<Value>(&bytes).unwrap()["id"],
         "budget-ok"
     );
-    // Under budget token also passes (40 < 100).
+    // Under budget token also passes (40 + reservation < 10000).
     let (status, _, _) = post_json(
         &app.base,
         "/v1/chat/completions",
@@ -1339,14 +1321,14 @@ tokens:
     assert_eq!(non_stream_row.input_tokens, Some(11));
     assert_eq!(non_stream_row.output_tokens, Some(22));
     assert_eq!(non_stream_row.cache_read_tokens, Some(3));
-    // (11 * 2.0 + 22 * 4.0 + 3 * 1.0) / 1e6
-    assert!(approx_eq(non_stream_row.cost_usd, 0.000113));
+    // ((11 - 3) * 2.0 + 3 * 1.0 + 22 * 4.0) / 1e6
+    assert!(approx_eq(non_stream_row.cost_usd, 0.000107));
     let stream_row = rows.iter().find(|r| r.stream == 1).expect("sse row");
     assert_eq!(stream_row.input_tokens, Some(20));
     assert_eq!(stream_row.output_tokens, Some(30));
     assert_eq!(stream_row.cache_read_tokens, Some(5));
-    // (20 * 2.0 + 30 * 4.0 + 5 * 1.0) / 1e6
-    assert!(approx_eq(stream_row.cost_usd, 0.000165));
+    // ((20 - 5) * 2.0 + 5 * 1.0 + 30 * 4.0) / 1e6
+    assert!(approx_eq(stream_row.cost_usd, 0.000155));
 }
 
 #[tokio::test]
@@ -1441,9 +1423,9 @@ async fn sse_edge_cases_split_events_multiline_data_usage_and_done() {
     assert_eq!(row.input_tokens, Some(33));
     assert_eq!(row.output_tokens, Some(7));
     assert_eq!(row.cache_read_tokens, Some(2));
-    // (33 * 1.0 + 7 * 2.0 + 2 * 0.5) / 1e6
+    // ((33 - 2) * 1.0 + 2 * 0.5 + 7 * 2.0) / 1e6
     assert!(
-        approx_eq(row.cost_usd, 0.000048),
+        approx_eq(row.cost_usd, 0.000046),
         "cost: {:?}",
         row.cost_usd
     );

@@ -110,9 +110,25 @@ fn temp_db_path() -> PathBuf {
     ))
 }
 
-async fn spawn_app(yaml: &str) -> String {
-    let cfg = Config::parse_with_env(yaml, |_| None).expect("test config parses");
-    let db = Db::open(&temp_db_path()).await.expect("db open");
+struct TestApp {
+    base: String,
+    db_path: PathBuf,
+}
+
+async fn spawn_app_full(yaml: &str) -> TestApp {
+    let db_path = temp_db_path();
+    let db_path_str = db_path.display().to_string();
+    let yaml = if yaml.contains("database:") {
+        yaml.replace("/tmp/llmgate-test-unused.sqlite", &db_path_str)
+    } else {
+        yaml.replacen(
+            "version: 1\n",
+            &format!("version: 1\ndatabase: \"{db_path_str}\"\n"),
+            1,
+        )
+    };
+    let cfg = Config::parse_with_env(&yaml, |_| None).expect("test config parses");
+    let db = Db::open(&db_path).await.expect("db open");
     let limits = Arc::new(LimitTracker::new(&cfg.limits));
     let http = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -126,7 +142,74 @@ async fn spawn_app(yaml: &str) -> String {
     tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
     });
-    format!("http://{addr}")
+    TestApp {
+        base: format!("http://{addr}"),
+        db_path,
+    }
+}
+
+async fn spawn_app(yaml: &str) -> String {
+    spawn_app_full(yaml).await.base
+}
+
+#[derive(Debug, Clone)]
+struct UsageRow {
+    outcome: String,
+    error: Option<String>,
+    status: Option<i64>,
+    stream: i64,
+    input_tokens: Option<i64>,
+    output_tokens: Option<i64>,
+    cost_usd: Option<f64>,
+}
+
+fn read_usage_rows(db_path: &std::path::Path) -> Vec<UsageRow> {
+    let Ok(conn) = rusqlite::Connection::open(db_path) else {
+        return Vec::new();
+    };
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT outcome, error, status, stream, input_tokens, output_tokens, cost_usd
+         FROM usage ORDER BY id",
+    ) else {
+        return Vec::new();
+    };
+    let rows = stmt.query_map([], |row| {
+        Ok(UsageRow {
+            outcome: row.get(0)?,
+            error: row.get(1)?,
+            status: row.get(2)?,
+            stream: row.get(3)?,
+            input_tokens: row.get(4)?,
+            output_tokens: row.get(5)?,
+            cost_usd: row.get(6)?,
+        })
+    });
+    match rows {
+        Ok(iter) => iter.filter_map(Result::ok).collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+async fn wait_for_usage_rows(db_path: &std::path::Path, min_rows: usize) -> Vec<UsageRow> {
+    let mut last = Vec::new();
+    for _ in 0..150 {
+        last = read_usage_rows(db_path);
+        if last.len() >= min_rows {
+            return last;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    last
+}
+
+fn assert_body_redacted(body: &[u8], forbidden: &[&str]) {
+    let text = String::from_utf8_lossy(body);
+    for needle in forbidden {
+        assert!(
+            !text.contains(needle),
+            "error body leaked {needle:?}: {text}"
+        );
+    }
 }
 
 fn base_yaml(primary_base: &str, secondary_base: &str, max_request_bytes: usize) -> String {
@@ -137,6 +220,7 @@ listen: "127.0.0.1:0"
 database: "/tmp/llmgate-test-unused.sqlite"
 limits:
   max_request_bytes: {max_request_bytes}
+  max_response_bytes: 67108864
   max_response_secs: 30
   connect_timeout_secs: 2
   upstream_idle_timeout_secs: 5
@@ -1033,4 +1117,443 @@ tokens:
         Some("Bearer openai-secret")
     );
     assert_eq!(captured[1].json()["model"], "resp-upstream");
+}
+
+#[tokio::test]
+async fn oversized_non_stream_response_is_aborted_and_records_error() {
+    let big = json!({
+        "id": "big",
+        "padding": "x".repeat(5000),
+        "usage": {"prompt_tokens": 7, "completion_tokens": 3}
+    });
+    let (mock_base, _capture) = spawn_mock(move |_| json_response(200, big.clone())).await;
+    let yaml = base_yaml(
+        &format!("{mock_base}/v1"),
+        &format!("{mock_base}/v1"),
+        1_048_576,
+    )
+    .replace("max_response_bytes: 67108864", "max_response_bytes: 512");
+    let app = spawn_app_full(&yaml).await;
+
+    let body = json!({"model": "other-model", "messages": []});
+    let (status, _, bytes) = post_json(
+        &app.base,
+        "/v1/chat/completions",
+        Some("client-token"),
+        &[],
+        &body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        bytes.len() <= 512,
+        "forwarded {} bytes beyond cap",
+        bytes.len()
+    );
+
+    let rows = wait_for_usage_rows(&app.db_path, 1).await;
+    assert_eq!(rows.len(), 1, "rows: {rows:?}");
+    assert_eq!(rows[0].outcome, "error");
+    assert_eq!(rows[0].error.as_deref(), Some("response_too_large"));
+    assert_eq!(rows[0].status, Some(200));
+    assert_eq!(rows[0].input_tokens, None);
+    assert_eq!(rows[0].output_tokens, None);
+    assert_eq!(rows[0].cost_usd, None);
+}
+
+#[tokio::test]
+async fn never_ending_sse_response_is_cut_at_max_response_bytes() {
+    let (mock_base, _capture) = spawn_mock(|_| {
+        let chunk = Bytes::from_static(
+            b"data: {\"id\":\"s\",\"choices\":[{\"delta\":{\"content\":\"streaming\"}}]}\n\n",
+        );
+        let stream = futures_util::stream::unfold(0u64, move |n| {
+            let chunk = chunk.clone();
+            async move {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                Some((Ok::<Bytes, std::io::Error>(chunk), n + 1))
+            }
+        });
+        let mut response = Response::new(Body::from_stream(stream));
+        *response.status_mut() = StatusCode::OK;
+        response.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/event-stream"),
+        );
+        response
+    })
+    .await;
+    let yaml = base_yaml(
+        &format!("{mock_base}/v1"),
+        &format!("{mock_base}/v1"),
+        1_048_576,
+    )
+    .replace("max_response_bytes: 67108864", "max_response_bytes: 512");
+    let app = spawn_app_full(&yaml).await;
+
+    let body = json!({"model": "other-model", "stream": true, "messages": []});
+    let (status, _, bytes) = tokio::time::timeout(
+        Duration::from_secs(3),
+        post_json(
+            &app.base,
+            "/v1/chat/completions",
+            Some("client-token"),
+            &[],
+            &body,
+        ),
+    )
+    .await
+    .expect("proxy must stop an unbounded SSE stream at max_response_bytes");
+    assert_eq!(status, StatusCode::OK);
+    assert!(bytes.len() <= 512, "forwarded {} bytes", bytes.len());
+    assert!(!bytes.is_empty());
+
+    let rows = wait_for_usage_rows(&app.db_path, 1).await;
+    assert_eq!(rows.len(), 1, "rows: {rows:?}");
+    assert_eq!(rows[0].outcome, "error");
+    assert_eq!(rows[0].error.as_deref(), Some("response_too_large"));
+    assert_eq!(rows[0].stream, 1);
+}
+
+#[tokio::test]
+async fn client_errors_are_redacted_and_store_fixed_categories() {
+    let (mock_base, _capture) = spawn_mock(|_| {
+        json_response(
+            200,
+            json!({"id": "ok", "usage": {"prompt_tokens": 2, "completion_tokens": 1}}),
+        )
+    })
+    .await;
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_addr = closed.local_addr().unwrap();
+    drop(closed);
+    let yaml = format!(
+        r#"
+version: 1
+limits:
+  connect_timeout_secs: 1
+  provider_timeout_secs: 2
+providers:
+  - id: provider-secret-id
+    base_url: "{mock_base}/v1"
+    api_key: "provider-secret-key"
+    auth: bearer
+  - id: dead-secret-id
+    base_url: "http://{closed_addr}/v1"
+    auth: none
+  - id: anth-secret-id
+    base_url: "{mock_base}/v1"
+    api_key: "anth-secret-key"
+    auth: x_api_key
+    api: anthropic
+routes:
+  - id: route-secret-id
+    match: "secret-model"
+    provider: provider-secret-id
+    upstream_model: "secret-upstream"
+  - id: route-alone-secret
+    match: "alone-model"
+    provider: dead-secret-id
+    upstream_model: "alone-upstream"
+  - id: route-anth-secret
+    match: "anth-model"
+    provider: anth-secret-id
+    upstream_model: "anth-upstream"
+tokens:
+  - id: tok-secret-id
+    token: "tok-secret-value"
+    allowed_routes: ["route-secret-id"]
+    rpm: 1
+  - id: limited-secret-id
+    token: "limited-secret-value"
+    allowed_routes: ["route-alone-secret", "route-anth-secret"]
+  - id: budget-secret-id
+    token: "budget-secret-value"
+    allowed_routes: ["route-secret-id"]
+    monthly_token_budget: 0
+"#
+    );
+    let app = spawn_app_full(&yaml).await;
+    let host = mock_base
+        .trim_start_matches("http://")
+        .split('/')
+        .next()
+        .unwrap()
+        .to_string();
+    let forbidden = [
+        "tok-secret-id",
+        "tok-secret-value",
+        "limited-secret-id",
+        "limited-secret-value",
+        "budget-secret-id",
+        "budget-secret-value",
+        "route-secret-id",
+        "route-alone-secret",
+        "route-anth-secret",
+        "provider-secret-id",
+        "dead-secret-id",
+        "anth-secret-id",
+        "provider-secret-key",
+        "secret-upstream",
+        "alone-upstream",
+        "anth-upstream",
+        host.as_str(),
+        "127.0.0.1",
+        "http://",
+        "https://",
+        "reqwest",
+        "connection refused",
+    ];
+
+    // 403 route_not_allowed.
+    let (status, _, bytes) = post_json(
+        &app.base,
+        "/v1/chat/completions",
+        Some("limited-secret-value"),
+        &[],
+        &json!({"model": "secret-model", "messages": []}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_body_redacted(&bytes, &forbidden);
+
+    // 404 unknown model.
+    let (status, _, bytes) = post_json(
+        &app.base,
+        "/v1/chat/completions",
+        Some("limited-secret-value"),
+        &[],
+        &json!({"model": "unknown-model", "messages": []}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_body_redacted(&bytes, &forbidden);
+
+    // 400 unsupported endpoint (Anthropic provider on /v1/chat/completions).
+    let (status, _, bytes) = post_json(
+        &app.base,
+        "/v1/chat/completions",
+        Some("limited-secret-value"),
+        &[],
+        &json!({"model": "anth-model", "messages": []}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_body_redacted(&bytes, &forbidden);
+
+    // 400 invalid JSON body.
+    let client = reqwest::Client::new();
+    let response = client
+        .post(format!("{}/v1/chat/completions", app.base))
+        .bearer_auth("limited-secret-value")
+        .body("{not json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_body_redacted(&response.bytes().await.unwrap(), &forbidden);
+
+    // 502 when all upstream attempts fail.
+    let (status, _, bytes) = post_json(
+        &app.base,
+        "/v1/chat/completions",
+        Some("limited-secret-value"),
+        &[],
+        &json!({"model": "alone-model", "messages": []}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_body_redacted(&bytes, &forbidden);
+
+    // 429 monthly budget.
+    let (status, _, bytes) = post_json(
+        &app.base,
+        "/v1/chat/completions",
+        Some("budget-secret-value"),
+        &[],
+        &json!({"model": "secret-model", "messages": []}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_body_redacted(&bytes, &forbidden);
+
+    // 429 RPM limit: first request succeeds, second is limited.
+    let (status, _, bytes) = post_json(
+        &app.base,
+        "/v1/chat/completions",
+        Some("tok-secret-value"),
+        &[],
+        &json!({"model": "secret-model", "messages": []}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_body_redacted(&bytes, &forbidden);
+    let (status, headers, bytes) = post_json(
+        &app.base,
+        "/v1/chat/completions",
+        Some("tok-secret-value"),
+        &[],
+        &json!({"model": "secret-model", "messages": []}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(headers.get("retry-after").is_some());
+    assert_body_redacted(&bytes, &forbidden);
+
+    let rows = wait_for_usage_rows(&app.db_path, 7).await;
+    assert!(rows.len() >= 7, "rows: {rows:?}");
+    let categories: Vec<&str> = rows.iter().filter_map(|row| row.error.as_deref()).collect();
+    for expected in [
+        "route_not_allowed",
+        "model_not_found",
+        "unsupported_endpoint",
+        "upstream_unavailable",
+        "budget_exceeded",
+        "rate_limited",
+    ] {
+        assert!(
+            categories.contains(&expected),
+            "missing category {expected}: {categories:?}"
+        );
+    }
+    assert!(rows.iter().any(|row| row.outcome == "rejected"));
+    assert!(rows.iter().any(|row| row.outcome == "error"));
+}
+
+#[tokio::test]
+async fn two_xx_error_envelopes_record_error_outcome_without_provider_text() {
+    let (mock_base, _capture) = spawn_mock(|cap| {
+        if cap.json()["stream"].as_bool().unwrap_or(false) {
+            raw_response(
+                200,
+                "text/event-stream",
+                "event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"sse-secret-detail\"}}\n\n",
+            )
+        } else {
+            json_response(
+                200,
+                json!({"error": {"message": "json-secret-detail", "type": "server_error"}}),
+            )
+        }
+    })
+    .await;
+    let yaml = base_yaml(
+        &format!("{mock_base}/v1"),
+        &format!("{mock_base}/v1"),
+        1_048_576,
+    );
+    let app = spawn_app_full(&yaml).await;
+
+    let (status, _, _) = post_json(
+        &app.base,
+        "/v1/chat/completions",
+        Some("client-token"),
+        &[],
+        &json!({"model": "other-model", "messages": []}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = post_json(
+        &app.base,
+        "/v1/chat/completions",
+        Some("client-token"),
+        &[],
+        &json!({"model": "other-model", "stream": true, "messages": []}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let rows = wait_for_usage_rows(&app.db_path, 2).await;
+    assert_eq!(rows.len(), 2, "rows: {rows:?}");
+    for row in &rows {
+        assert_eq!(row.outcome, "error", "row: {row:?}");
+        assert_eq!(row.error.as_deref(), Some("upstream_error"));
+        assert_eq!(row.status, Some(200));
+        let error = row.error.clone().unwrap_or_default();
+        assert!(!error.contains("secret-detail"), "error leaked: {error}");
+    }
+    assert_eq!(rows[0].stream, 0);
+    assert_eq!(rows[1].stream, 1);
+    assert_eq!(rows[0].input_tokens, None);
+    assert_eq!(rows[1].input_tokens, None);
+}
+
+#[tokio::test]
+async fn admission_reservation_honors_max_tokens_and_finalizes_row() {
+    let (mock_base, capture) = spawn_mock(|_| {
+        json_response(
+            200,
+            json!({
+                "id": "admitted",
+                "usage": {"prompt_tokens": 5, "completion_tokens": 5}
+            }),
+        )
+    })
+    .await;
+    let yaml = format!(
+        r#"
+version: 1
+limits:
+  connect_timeout_secs: 2
+  provider_timeout_secs: 5
+providers:
+  - id: mock
+    base_url: "{mock_base}/v1"
+    auth: none
+routes:
+  - id: main
+    match: "go/model-a"
+    provider: mock
+    upstream_model: "upstream-model-a"
+    max_output_tokens: 4096
+    costs:
+      input: 1.0
+      output: 2.0
+      cache_read: 0.0
+tokens:
+  - id: budget
+    token: "budget-token"
+    allowed_routes: ["main"]
+    monthly_token_budget: 100
+"#
+    );
+    let app = spawn_app_full(&yaml).await;
+
+    // Explicit max_tokens keeps the reservation under the 100-token budget.
+    let (status, _, _) = post_json(
+        &app.base,
+        "/v1/chat/completions",
+        Some("budget-token"),
+        &[],
+        &json!({"model": "go/model-a", "max_tokens": 10, "messages": []}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Without max_tokens the route default (4096) reservation exceeds budget.
+    let (status, _, bytes) = post_json(
+        &app.base,
+        "/v1/chat/completions",
+        Some("budget-token"),
+        &[],
+        &json!({"model": "go/model-a", "messages": []}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(value["error"]["code"], "budget_exceeded");
+    assert_eq!(value["error"]["message"], "monthly budget exceeded");
+    assert_eq!(capture.lock().unwrap().len(), 1);
+
+    let rows = wait_for_usage_rows(&app.db_path, 2).await;
+    assert_eq!(rows.len(), 2, "rows: {rows:?}");
+    assert_eq!(rows[0].outcome, "ok");
+    assert_eq!(rows[0].error, None);
+    assert_eq!(rows[0].input_tokens, Some(5));
+    assert_eq!(rows[0].output_tokens, Some(5));
+    let cost = rows[0].cost_usd.expect("cost");
+    assert!((cost - 0.000015).abs() < 1e-12, "cost={cost}");
+    assert_eq!(rows[1].outcome, "rejected");
+    assert_eq!(rows[1].error.as_deref(), Some("budget_exceeded"));
+    assert_eq!(rows[1].status, Some(429));
 }

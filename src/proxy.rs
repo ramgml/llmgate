@@ -19,7 +19,7 @@ use crate::config::{
     AuthScheme, Config, Costs, ProviderApi, ProviderConfig, RouteConfig, RouteMatch,
     RouteResolution,
 };
-use crate::db::{Db, NewUsage};
+use crate::db::{AdmissionRequest, AdmitError, Db, NewUsage, Reservation, UsageFinalize};
 use crate::error::openai_error;
 use crate::limits::LimitGuard;
 use crate::state::AppState;
@@ -90,8 +90,14 @@ pub async fn messages(State(state): State<AppState>, headers: HeaderMap, body: B
     handle_proxy(state, headers, body, Endpoint::Messages).await
 }
 
-pub async fn healthz() -> Response {
-    axum::Json(json!({ "status": "ok" })).into_response()
+pub async fn healthz(State(state): State<AppState>) -> Response {
+    if state.db.health().await {
+        axum::Json(json!({ "status": "ok" })).into_response()
+    } else {
+        let mut response = axum::Json(json!({ "status": "unavailable" })).into_response();
+        *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+        response
+    }
 }
 
 pub async fn list_models(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -276,12 +282,19 @@ async fn handle_proxy(
         .get("stream")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let requested_output_tokens = object
+        .get("max_tokens")
+        .and_then(json_positive_u64)
+        .or_else(|| {
+            object
+                .get("max_completion_tokens")
+                .and_then(json_positive_u64)
+        });
 
     // 4. Resolve route.
     let resolution = match cfg.resolve_route(&requested_model) {
         Some(resolution) => resolution,
         None => {
-            let message = format!("model '{requested_model}' is not configured");
             record_rejected(
                 &state,
                 started_at_ms,
@@ -291,19 +304,20 @@ async fn handle_proxy(
                 endpoint,
                 stream_requested,
                 StatusCode::NOT_FOUND,
-                message.clone(),
+                "model_not_found",
             )
             .await;
-            return openai_error(StatusCode::NOT_FOUND, "model_not_found", &message, None);
+            return openai_error(
+                StatusCode::NOT_FOUND,
+                "model_not_found",
+                "model not found",
+                None,
+            );
         }
     };
 
     // 5. Primary route authorization.
     if !token.allows_route(&resolution.route.id) {
-        let message = format!(
-            "token '{}' is not allowed to use route '{}'",
-            token.id, resolution.route.id
-        );
         record_rejected(
             &state,
             started_at_ms,
@@ -317,18 +331,19 @@ async fn handle_proxy(
             endpoint,
             stream_requested,
             StatusCode::FORBIDDEN,
-            message.clone(),
+            "route_not_allowed",
         )
         .await;
-        return openai_error(StatusCode::FORBIDDEN, "route_not_allowed", &message, None);
+        tracing::debug!("route authorization rejected request");
+        return openai_error(
+            StatusCode::FORBIDDEN,
+            "route_not_allowed",
+            "route not allowed for this token",
+            None,
+        );
     }
 
     if !endpoint.supported_by(resolution.provider.api) {
-        let message = format!(
-            "provider '{}' does not support endpoint '{}'",
-            resolution.provider.id,
-            endpoint.path()
-        );
         record_rejected(
             &state,
             started_at_ms,
@@ -342,13 +357,14 @@ async fn handle_proxy(
             endpoint,
             stream_requested,
             StatusCode::BAD_REQUEST,
-            message.clone(),
+            "unsupported_endpoint",
         )
         .await;
+        tracing::debug!("provider API does not support requested endpoint");
         return openai_error(
             StatusCode::BAD_REQUEST,
             "unsupported_endpoint",
-            &message,
+            "endpoint not supported for this model",
             None,
         );
     }
@@ -378,7 +394,7 @@ async fn handle_proxy(
                 endpoint,
                 stream_requested,
                 err.status,
-                err.message.clone(),
+                "rate_limited",
             )
             .await;
             let retry_after = if err.status == StatusCode::TOO_MANY_REQUESTS {
@@ -386,42 +402,100 @@ async fn handle_proxy(
             } else {
                 err.retry_after
             };
-            return openai_error(err.status, "rate_limit_exceeded", &err.message, retry_after);
+            tracing::warn!(status = err.status.as_u16(), "rate limit rejected request");
+            return openai_error(
+                err.status,
+                "rate_limit_exceeded",
+                "rate limit exceeded",
+                retry_after,
+            );
         }
     };
-    if let Err(err) = state
-        .db
-        .check_monthly_budget(
-            &token.id,
-            token.monthly_token_budget,
-            token.monthly_usd_budget,
-        )
-        .await
-    {
-        let status = StatusCode::TOO_MANY_REQUESTS;
-        record_rejected(
-            &state,
-            started_at_ms,
-            &token,
-            &requested_model,
-            Some((
-                &resolution.route.id,
-                &resolution.upstream_model,
-                &resolution.provider.id,
-            )),
-            endpoint,
-            stream_requested,
-            status,
-            err.message.clone(),
-        )
-        .await;
-        return openai_error(
-            status,
-            "budget_exceeded",
-            &err.message,
-            Some(seconds_until_next_month()),
-        );
-    }
+    // 7. Atomic budget admission (fail closed). Reserve conservative
+    // estimated tokens/USD and insert the in_progress row before upstream.
+    let input_est = (u64::try_from(raw_body.len()).unwrap_or(u64::MAX) / 4).max(1);
+    let output_est = requested_output_tokens.unwrap_or_else(|| {
+        resolution
+            .route
+            .max_output_tokens
+            .unwrap_or(16_384)
+            .min(16_384)
+    });
+    let reserve_usd = resolution
+        .route
+        .costs
+        .as_ref()
+        .map(|costs| {
+            (input_est as f64 * costs.input + output_est as f64 * costs.output) / 1_000_000.0
+        })
+        .unwrap_or(0.0);
+    let reserve = Reservation {
+        tokens: input_est.saturating_add(output_est),
+        usd: reserve_usd,
+    };
+    let base_rec = NewUsage {
+        started_at_ms,
+        finished_at_ms: None,
+        token_id: token.id.clone(),
+        route_id: Some(resolution.route.id.clone()),
+        requested_model: requested_model.clone(),
+        upstream_model: Some(resolution.upstream_model.clone()),
+        provider: Some(resolution.provider.id.clone()),
+        endpoint: endpoint.path().to_string(),
+        status: None,
+        stream: stream_requested,
+        outcome: String::new(),
+        input_tokens: None,
+        output_tokens: None,
+        cache_read_tokens: None,
+        cost_usd: None,
+        duration_ms: None,
+        error: None,
+    };
+    let admission = AdmissionRequest {
+        rec: base_rec.clone(),
+        token_budget: token.monthly_token_budget,
+        usd_budget: token.monthly_usd_budget,
+        reserve,
+    };
+    let row_id = match state.db.admit(admission).await {
+        Ok(row_id) => row_id,
+        Err(AdmitError::Budget(_)) => {
+            let status = StatusCode::TOO_MANY_REQUESTS;
+            record_rejected(
+                &state,
+                started_at_ms,
+                &token,
+                &requested_model,
+                Some((
+                    &resolution.route.id,
+                    &resolution.upstream_model,
+                    &resolution.provider.id,
+                )),
+                endpoint,
+                stream_requested,
+                status,
+                "budget_exceeded",
+            )
+            .await;
+            tracing::warn!("monthly budget exceeded");
+            return openai_error(
+                status,
+                "budget_exceeded",
+                "monthly budget exceeded",
+                Some(seconds_until_next_month()),
+            );
+        }
+        Err(AdmitError::Unavailable(err)) => {
+            tracing::error!(error = %err, "usage admission unavailable");
+            return openai_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "service_unavailable",
+                "service temporarily unavailable",
+                None,
+            );
+        }
+    };
 
     // 7. Build fallback chain (allowed + compatible fallbacks only, in
     // configured order; nested fallback routes are flattened breadth-first).
@@ -444,7 +518,6 @@ async fn handle_proxy(
         let compatible = endpoint.supported_by(target.provider.api);
         if !allowed {
             tracing::debug!(
-                token = %token.id,
                 fallback = %route_id,
                 "skipping fallback route not allowed for token"
             );
@@ -459,27 +532,16 @@ async fn handle_proxy(
         queue.extend(nested);
     }
 
-    let mut rec = NewUsage {
-        started_at_ms,
-        finished_at_ms: None,
-        token_id: token.id.clone(),
-        route_id: None,
-        requested_model: requested_model.clone(),
-        upstream_model: None,
-        provider: None,
-        endpoint: endpoint.path().to_string(),
-        status: None,
-        stream: stream_requested,
-        outcome: String::new(),
-        input_tokens: None,
-        output_tokens: None,
-        cache_read_tokens: None,
-        cost_usd: None,
-        duration_ms: None,
-        error: None,
-    };
+    let mut rec = base_rec;
+    #[derive(Clone, Copy)]
+    enum UpstreamFailureKind {
+        Timeout,
+        Unavailable,
+    }
+
     let mut guard_opt = Some(limit_guard);
-    let mut last_error: Option<String> = None;
+    let mut last_failure: Option<UpstreamFailureKind> = None;
+    let mut last_request_id: Option<String> = None;
 
     for (index, target) in attempts.iter().enumerate() {
         rec.route_id = Some(target.route.id.clone());
@@ -498,32 +560,39 @@ async fn handle_proxy(
         let body_bytes = match serde_json::to_vec(&attempt_body) {
             Ok(bytes) => bytes,
             Err(_) => {
-                return openai_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "internal_error",
-                    "failed to serialize request body",
-                    None,
-                );
+                last_failure = Some(UpstreamFailureKind::Unavailable);
+                continue;
             }
         };
 
-        let url = format!(
-            "{}{}",
-            target.provider.base_url.trim_end_matches('/'),
-            endpoint.suffix()
-        );
         let request_id = new_request_id();
+        last_request_id = Some(request_id.clone());
+        let Some(url) = upstream_url(&target.provider.base_url, endpoint.suffix()) else {
+            last_failure = Some(UpstreamFailureKind::Unavailable);
+            tracing::warn!(
+                request_id = %request_id,
+                route = %target.route.id,
+                "invalid upstream base URL"
+            );
+            continue;
+        };
         let request_headers =
             match build_upstream_headers(&headers, target.provider, &token, &request_id) {
                 Ok(headers) => headers,
                 Err(err) => {
-                    last_error = Some(err);
+                    last_failure = Some(UpstreamFailureKind::Unavailable);
+                    tracing::warn!(
+                        request_id = %request_id,
+                        route = %target.route.id,
+                        error = %err,
+                        "invalid upstream request headers"
+                    );
                     continue;
                 }
             };
 
         let client = state.http();
-        let request = client.post(&url).headers(request_headers).body(body_bytes);
+        let request = client.post(url).headers(request_headers).body(body_bytes);
 
         let headers_timeout = Duration::from_secs(
             target
@@ -533,7 +602,12 @@ async fn handle_proxy(
         );
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            last_error = Some("response deadline exceeded".to_string());
+            last_failure = Some(UpstreamFailureKind::Timeout);
+            tracing::warn!(
+                request_id = %request_id,
+                route = %target.route.id,
+                "response deadline exceeded before upstream request"
+            );
             break;
         }
         let wait = remaining.min(headers_timeout);
@@ -541,11 +615,9 @@ async fn handle_proxy(
         let sent = tokio::time::timeout(wait, request.send()).await;
         match sent {
             Err(_) => {
-                last_error = Some(format!(
-                    "upstream request timed out after {}s",
-                    wait.as_secs()
-                ));
+                last_failure = Some(UpstreamFailureKind::Timeout);
                 tracing::warn!(
+                    request_id = %request_id,
                     route = %target.route.id,
                     timeout_secs = wait.as_secs(),
                     "upstream request timed out"
@@ -553,8 +625,10 @@ async fn handle_proxy(
                 continue;
             }
             Ok(Err(err)) => {
-                last_error = Some(format!("upstream request failed: {err}"));
+                last_failure = Some(UpstreamFailureKind::Unavailable);
+                let err = err.without_url();
                 tracing::warn!(
+                    request_id = %request_id,
                     route = %target.route.id,
                     error = %err,
                     "upstream request failed"
@@ -566,8 +640,9 @@ async fn handle_proxy(
                 rec.status = Some(status.as_u16());
                 let retryable = status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error();
                 if retryable && index + 1 < attempts.len() {
-                    last_error = Some(format!("upstream returned HTTP {}", status.as_u16()));
+                    last_failure = Some(UpstreamFailureKind::Unavailable);
                     tracing::warn!(
+                        request_id = %request_id,
                         route = %target.route.id,
                         status = status.as_u16(),
                         "upstream error before response bytes, trying fallback"
@@ -585,14 +660,18 @@ async fn handle_proxy(
                 let upstream_headers = upstream.headers().clone();
                 let upstream_stream = upstream.bytes_stream();
                 let stream_state = StreamState {
-                    upstream: Box::pin(upstream_stream),
+                    upstream: Some(Box::pin(upstream_stream)),
                     parser: UsageParser::new(),
                     db: state.db.clone(),
+                    row_id,
                     _guard: guard_opt.take(),
                     rec,
                     costs,
                     deadline,
                     idle_timeout,
+                    max_response_bytes: cfg.limits.max_response_bytes,
+                    bytes_seen: 0,
+                    request_id,
                     finalized: false,
                 };
                 return streaming_response(status, &upstream_headers, stream_state);
@@ -601,18 +680,39 @@ async fn handle_proxy(
     }
 
     // All attempts failed before any upstream response was forwarded.
-    let message = last_error.unwrap_or_else(|| "all upstream attempts failed".to_string());
+    let error_category = match last_failure.unwrap_or(UpstreamFailureKind::Unavailable) {
+        UpstreamFailureKind::Timeout => "upstream_timeout",
+        UpstreamFailureKind::Unavailable => "upstream_unavailable",
+    };
+    if let Some(request_id) = &last_request_id {
+        tracing::warn!(
+            request_id = %request_id,
+            error = error_category,
+            "all upstream attempts failed"
+        );
+    } else {
+        tracing::warn!(error = error_category, "all upstream attempts failed");
+    }
     let finished = now_ms();
-    rec.status = Some(StatusCode::BAD_GATEWAY.as_u16());
-    rec.finished_at_ms = Some(finished);
-    rec.duration_ms = Some((finished - rec.started_at_ms).max(0));
-    rec.outcome = "error".to_string();
-    rec.error = Some(message.clone());
-    insert_best_effort(&state.db, rec).await;
+    let upd = UsageFinalize {
+        finished_at_ms: finished,
+        route_id: rec.route_id.clone(),
+        upstream_model: rec.upstream_model.clone(),
+        provider: rec.provider.clone(),
+        status: Some(StatusCode::BAD_GATEWAY.as_u16()),
+        outcome: "error".to_string(),
+        input_tokens: None,
+        output_tokens: None,
+        cache_read_tokens: None,
+        cost_usd: None,
+        duration_ms: Some((finished - rec.started_at_ms).max(0)),
+        error: Some(error_category.to_string()),
+    };
+    state.db.finalize(row_id, upd).await;
     openai_error(
         StatusCode::BAD_GATEWAY,
         "upstream_unavailable",
-        &format!("upstream request failed: {message}"),
+        "upstream request failed",
         None,
     )
 }
@@ -647,6 +747,30 @@ async fn read_limited_body(body: Body, max: usize) -> Result<Bytes, Response> {
         buf.extend_from_slice(&chunk);
     }
     Ok(Bytes::from(buf))
+}
+
+fn json_positive_u64(value: &Value) -> Option<u64> {
+    if let Some(n) = value.as_u64() {
+        return (n > 0).then_some(n);
+    }
+    let f = value.as_f64()?;
+    if f.is_finite() && f > 0.0 {
+        Some(f.min(u64::MAX as f64) as u64)
+    } else {
+        None
+    }
+}
+
+fn upstream_url(base_url: &str, suffix: &str) -> Option<reqwest::Url> {
+    let mut url = reqwest::Url::parse(base_url).ok()?;
+    {
+        let mut segments = url.path_segments_mut().ok()?;
+        segments.pop_if_empty();
+        for segment in suffix.split('/').filter(|segment| !segment.is_empty()) {
+            segments.push(segment);
+        }
+    }
+    Some(url)
 }
 
 /// Stable per-token OpenCode-like session id: `ses_` + first 32 lowercase hex
@@ -757,27 +881,39 @@ fn new_request_id() -> String {
     digest[..32].to_string()
 }
 
+type UpstreamStream = std::pin::Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>;
+
 struct StreamState {
-    upstream: std::pin::Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
+    upstream: Option<UpstreamStream>,
     parser: UsageParser,
     db: Db,
+    row_id: i64,
     _guard: Option<LimitGuard>,
     rec: NewUsage,
     costs: Option<Costs>,
     deadline: Instant,
     idle_timeout: Duration,
+    max_response_bytes: usize,
+    bytes_seen: usize,
+    request_id: String,
     finalized: bool,
 }
 
+#[derive(Clone, Copy)]
 enum FinalizeReason {
     Eof,
-    StreamError(String),
-    Timeout(String),
+    StreamError,
+    Timeout,
     ClientDrop,
+    ResponseTooLarge,
 }
 
 impl StreamState {
-    fn finalize_record(&mut self, reason: FinalizeReason) -> Option<NewUsage> {
+    fn drop_upstream(&mut self) {
+        self.upstream = None;
+    }
+
+    fn finalize_update(&mut self, reason: FinalizeReason) -> Option<UsageFinalize> {
         if self.finalized {
             return None;
         }
@@ -786,77 +922,94 @@ impl StreamState {
 
         let status = self.rec.status.unwrap_or(0);
         let status_is_error = status >= 400;
-        let (outcome, error): (&str, Option<String>) = match reason {
+        let parser_error = self.parser.has_error();
+        let (outcome, error): (&'static str, Option<&'static str>) = match reason {
+            FinalizeReason::ResponseTooLarge => ("error", Some("response_too_large")),
             FinalizeReason::Eof => {
-                if status_is_error {
-                    ("error", Some(format!("upstream returned HTTP {status}")))
+                if status_is_error || parser_error {
+                    ("error", Some("upstream_error"))
                 } else if self.parser.is_complete() {
                     ("ok", None)
+                } else if self.parser.overflowed() || self.parser.parse_failed() {
+                    ("incomplete", Some("stream_parse_error"))
                 } else {
-                    let message = if self.parser.has_error() {
-                        self.parser
-                            .error_message()
-                            .map(str::to_string)
-                            .unwrap_or_else(|| "upstream stream error".to_string())
-                    } else if self.parser.is_incomplete() {
-                        "upstream response incomplete".to_string()
-                    } else {
-                        "stream ended without terminal marker".to_string()
-                    };
-                    ("incomplete", Some(message))
+                    ("incomplete", Some("stream_incomplete"))
                 }
             }
-            FinalizeReason::StreamError(message) | FinalizeReason::Timeout(message) => {
-                if status_is_error {
-                    ("error", Some(message))
+            FinalizeReason::StreamError => {
+                if status_is_error || parser_error {
+                    ("error", Some("upstream_error"))
                 } else {
-                    ("incomplete", Some(message))
+                    ("incomplete", Some("stream_incomplete"))
+                }
+            }
+            FinalizeReason::Timeout => {
+                if status_is_error || parser_error {
+                    ("error", Some("upstream_error"))
+                } else {
+                    ("incomplete", Some("upstream_timeout"))
                 }
             }
             FinalizeReason::ClientDrop => {
-                if status_is_error {
-                    (
-                        "error",
-                        Some("client disconnected before response completed".to_string()),
-                    )
+                if status_is_error || parser_error {
+                    ("error", Some("upstream_error"))
                 } else if self.parser.is_complete() {
                     ("ok", None)
                 } else {
-                    ("incomplete", Some("client disconnected".to_string()))
+                    ("incomplete", Some("client_disconnect"))
                 }
             }
         };
 
+        if outcome != "ok" {
+            tracing::warn!(
+                request_id = %self.request_id,
+                outcome,
+                error = error.unwrap_or(""),
+                "proxy response finalized with non-ok outcome"
+            );
+        }
+
         let finished = now_ms();
-        self.rec.finished_at_ms = Some(finished);
-        self.rec.duration_ms = Some((finished - self.rec.started_at_ms).max(0));
-        self.rec.input_tokens = self.parser.input_tokens();
-        self.rec.output_tokens = self.parser.output_tokens();
-        self.rec.cache_read_tokens = self.parser.cache_read_tokens();
-        self.rec.cost_usd = compute_cost(
+        let input_tokens = self.parser.input_tokens();
+        let output_tokens = self.parser.output_tokens();
+        let cache_read_tokens = self.parser.cache_read_tokens();
+        let cost_usd = compute_cost(
             self.costs.as_ref(),
-            self.rec.input_tokens,
-            self.rec.output_tokens,
-            self.rec.cache_read_tokens,
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
         );
-        self.rec.outcome = outcome.to_string();
-        self.rec.error = error;
-        Some(self.rec.clone())
+        Some(UsageFinalize {
+            finished_at_ms: finished,
+            route_id: self.rec.route_id.clone(),
+            upstream_model: self.rec.upstream_model.clone(),
+            provider: self.rec.provider.clone(),
+            status: self.rec.status,
+            outcome: outcome.to_string(),
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cost_usd,
+            duration_ms: Some((finished - self.rec.started_at_ms).max(0)),
+            error: error.map(str::to_string),
+        })
     }
 }
 
 impl Drop for StreamState {
     fn drop(&mut self) {
-        if let Some(rec) = self.finalize_record(FinalizeReason::ClientDrop) {
-            spawn_insert(&self.db, rec);
+        if let Some(upd) = self.finalize_update(FinalizeReason::ClientDrop) {
+            spawn_finalize(&self.db, self.row_id, upd);
         }
     }
 }
 
 async fn finish_stream_state(state: &mut StreamState, reason: FinalizeReason) {
-    if let Some(rec) = state.finalize_record(reason) {
+    if let Some(upd) = state.finalize_update(reason) {
+        let row_id = state.row_id;
         let db = state.db.clone();
-        insert_best_effort(&db, rec).await;
+        db.finalize(row_id, upd).await;
     }
 }
 
@@ -875,7 +1028,8 @@ fn streaming_response(
         let idle_timeout = state.idle_timeout;
         let deadline = state.deadline;
         let wait = {
-            let next_fut = state.upstream.next();
+            let upstream = state.upstream.as_mut()?;
+            let next_fut = upstream.next();
             let idle_sleep = tokio::time::sleep(idle_timeout);
             let deadline_sleep = tokio::time::sleep_until(deadline);
             tokio::pin!(next_fut);
@@ -889,15 +1043,25 @@ fn streaming_response(
         };
         match wait {
             Wait::Item(Some(Ok(chunk))) => {
+                let next_total = state.bytes_seen.saturating_add(chunk.len());
+                if next_total > state.max_response_bytes {
+                    tracing::warn!(
+                        request_id = %state.request_id,
+                        max_response_bytes = state.max_response_bytes,
+                        "upstream response exceeded max_response_bytes"
+                    );
+                    state.drop_upstream();
+                    finish_stream_state(&mut state, FinalizeReason::ResponseTooLarge).await;
+                    return None;
+                }
+                state.bytes_seen = next_total;
                 state.parser.feed(&chunk);
                 Some((Ok::<Bytes, std::io::Error>(chunk), Some(state)))
             }
-            Wait::Item(Some(Err(err))) => {
-                finish_stream_state(
-                    &mut state,
-                    FinalizeReason::StreamError(format!("upstream stream error: {err}")),
-                )
-                .await;
+            Wait::Item(Some(Err(_))) => {
+                tracing::warn!(request_id = %state.request_id, "upstream stream error");
+                state.drop_upstream();
+                finish_stream_state(&mut state, FinalizeReason::StreamError).await;
                 None
             }
             Wait::Item(None) => {
@@ -905,19 +1069,15 @@ fn streaming_response(
                 None
             }
             Wait::Idle => {
-                finish_stream_state(
-                    &mut state,
-                    FinalizeReason::Timeout("upstream idle timeout".to_string()),
-                )
-                .await;
+                tracing::warn!(request_id = %state.request_id, "upstream idle timeout");
+                state.drop_upstream();
+                finish_stream_state(&mut state, FinalizeReason::Timeout).await;
                 None
             }
             Wait::Deadline => {
-                finish_stream_state(
-                    &mut state,
-                    FinalizeReason::Timeout("response deadline exceeded".to_string()),
-                )
-                .await;
+                tracing::warn!(request_id = %state.request_id, "response deadline exceeded");
+                state.drop_upstream();
+                finish_stream_state(&mut state, FinalizeReason::Timeout).await;
                 None
             }
         }
@@ -934,7 +1094,6 @@ fn streaming_response(
     }
     response
 }
-
 fn compute_cost(
     costs: Option<&Costs>,
     input_tokens: Option<u64>,
@@ -948,8 +1107,10 @@ fn compute_cost(
     let input = input_tokens.unwrap_or(0) as f64;
     let output = output_tokens.unwrap_or(0) as f64;
     let cache_read = cache_read_tokens.unwrap_or(0) as f64;
+    let billable_input = (input - cache_read).max(0.0);
     Some(
-        (input * costs.input + output * costs.output + cache_read * costs.cache_read) / 1_000_000.0,
+        (billable_input * costs.input + cache_read * costs.cache_read + output * costs.output)
+            / 1_000_000.0,
     )
 }
 
@@ -957,16 +1118,16 @@ async fn insert_best_effort(db: &Db, rec: NewUsage) {
     let _ = tokio::time::timeout(Duration::from_millis(250), db.insert_usage(rec)).await;
 }
 
-fn spawn_insert(db: &Db, rec: NewUsage) {
+fn spawn_finalize(db: &Db, row_id: i64, upd: UsageFinalize) {
     let db = db.clone();
     match tokio::runtime::Handle::try_current() {
         Ok(handle) => {
             handle.spawn(async move {
-                db.insert_usage(rec).await;
+                db.finalize(row_id, upd).await;
             });
         }
         Err(_) => {
-            tracing::warn!("no async runtime available to record usage row");
+            tracing::warn!(row_id, "no async runtime available to finalize usage row");
         }
     }
 }
@@ -981,7 +1142,7 @@ async fn record_rejected(
     endpoint: Endpoint,
     stream: bool,
     status: StatusCode,
-    message: String,
+    error_category: &'static str,
 ) {
     let finished = now_ms();
     let (route_id, upstream_model, provider) = match target {
@@ -1009,7 +1170,7 @@ async fn record_rejected(
         cache_read_tokens: None,
         cost_usd: None,
         duration_ms: Some((finished - started_at_ms).max(0)),
-        error: Some(message),
+        error: Some(error_category.to_string()),
     };
     insert_best_effort(&state.db, rec).await;
 }
@@ -1103,10 +1264,37 @@ mod tests {
             output: 2.0,
             cache_read: 0.5,
         };
+        // Cached tokens are billed at cache_read, not double-billed as input.
         let cost = compute_cost(Some(&costs), Some(1_000_000), Some(500_000), Some(200_000))
             .expect("cost");
-        assert!((cost - (1.0 + 1.0 + 0.1)).abs() < 1e-9);
+        assert!((cost - 1.9).abs() < 1e-9, "cost={cost}");
         assert_eq!(compute_cost(Some(&costs), None, None, None), None);
         assert_eq!(compute_cost(None, Some(1), Some(1), None), None);
+
+        let cost = compute_cost(Some(&costs), Some(40), Some(10), Some(4)).expect("cost");
+        assert!((cost - 0.000058).abs() < 1e-12, "cost={cost}");
+    }
+
+    #[test]
+    fn builds_upstream_urls_via_path_segments() {
+        assert_eq!(
+            upstream_url("http://127.0.0.1:8080/v1", "/chat/completions")
+                .unwrap()
+                .as_str(),
+            "http://127.0.0.1:8080/v1/chat/completions"
+        );
+        assert_eq!(
+            upstream_url("http://127.0.0.1:8080/v1/", "/messages")
+                .unwrap()
+                .as_str(),
+            "http://127.0.0.1:8080/v1/messages"
+        );
+        assert_eq!(
+            upstream_url("https://example.test", "/responses")
+                .unwrap()
+                .as_str(),
+            "https://example.test/responses"
+        );
+        assert!(upstream_url("not a url", "/chat/completions").is_none());
     }
 }
