@@ -3,6 +3,13 @@
 
 use serde_json::Value;
 
+/// Maximum retained SSE line/event buffer size. Beyond this parsing is
+/// skipped for the rest of the response while raw bytes still pass through.
+pub const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
+/// Maximum retained non-streaming JSON body size. Beyond this usage stays
+/// unknown and no further response bytes are accumulated.
+pub const MAX_JSON_BODY_BYTES: usize = 8 * 1024 * 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum Mode {
     #[default]
@@ -26,15 +33,18 @@ pub struct UsageParser {
     sse_buf: Vec<u8>,
     event_name: Option<String>,
     data_lines: Vec<String>,
+    data_bytes: usize,
     input_tokens: Option<u64>,
     output_tokens: Option<u64>,
     cache_read_tokens: Option<u64>,
     complete: bool,
     incomplete_terminal: bool,
     saw_error: bool,
-    error_message: Option<String>,
     finished: bool,
     json_ok: bool,
+    /// Set when a buffer cap was exceeded; parsing stops and usage stays
+    /// unknown for the rest of this response.
+    overflowed: bool,
 }
 
 impl UsageParser {
@@ -45,13 +55,23 @@ impl UsageParser {
     /// Feed raw bytes as received from upstream. Chunks may split anywhere,
     /// including inside a line or a multi-byte UTF-8 sequence.
     pub fn feed(&mut self, chunk: &[u8]) {
-        if chunk.is_empty() || self.finished {
+        if chunk.is_empty() || self.finished || self.overflowed {
             return;
         }
         match self.mode {
-            Mode::Json => self.raw.extend_from_slice(chunk),
+            Mode::Json => {
+                if self.raw.len().saturating_add(chunk.len()) > MAX_JSON_BODY_BYTES {
+                    self.overflow_parse();
+                    return;
+                }
+                self.raw.extend_from_slice(chunk);
+            }
             Mode::Sse => self.feed_sse(chunk),
             Mode::Unknown => {
+                if self.raw.len().saturating_add(chunk.len()) > MAX_JSON_BODY_BYTES {
+                    self.overflow_parse();
+                    return;
+                }
                 self.raw.extend_from_slice(chunk);
                 let first = self.raw.iter().copied().find(|b| !b.is_ascii_whitespace());
                 if let Some(b) = first {
@@ -74,6 +94,10 @@ impl UsageParser {
             return;
         }
         self.finished = true;
+        if self.overflowed {
+            self.complete = false;
+            return;
+        }
         match self.mode {
             Mode::Unknown => {
                 if self.raw.iter().any(|b| !b.is_ascii_whitespace()) {
@@ -101,33 +125,77 @@ impl UsageParser {
     }
 
     pub fn input_tokens(&self) -> Option<u64> {
-        self.input_tokens
+        if self.overflowed {
+            None
+        } else {
+            self.input_tokens
+        }
     }
 
     pub fn output_tokens(&self) -> Option<u64> {
-        self.output_tokens
+        if self.overflowed {
+            None
+        } else {
+            self.output_tokens
+        }
     }
 
     pub fn cache_read_tokens(&self) -> Option<u64> {
-        self.cache_read_tokens
+        if self.overflowed {
+            None
+        } else {
+            self.cache_read_tokens
+        }
     }
 
     /// True when a terminal completion marker was seen and no stream error or
     /// explicit incomplete terminal occurred.
     pub fn is_complete(&self) -> bool {
-        self.complete && !self.saw_error && !self.incomplete_terminal
+        !self.overflowed && self.complete && !self.saw_error && !self.incomplete_terminal
     }
 
     pub fn has_error(&self) -> bool {
-        self.saw_error
+        !self.overflowed && self.saw_error
     }
 
-    pub fn error_message(&self) -> Option<&str> {
-        self.error_message.as_deref()
+    /// Fixed short error category for the parser; never upstream-provided text.
+    pub fn error_category(&self) -> Option<&'static str> {
+        if !self.overflowed && self.saw_error {
+            Some("upstream_error")
+        } else {
+            None
+        }
     }
 
     pub fn is_incomplete(&self) -> bool {
         self.incomplete_terminal
+    }
+
+    pub fn overflowed(&self) -> bool {
+        self.overflowed
+    }
+
+    /// True when a non-streaming JSON body could not be parsed (truncated or
+    /// malformed), after finishing.
+    pub fn parse_failed(&self) -> bool {
+        self.mode == Mode::Json && self.finished && !self.json_ok && !self.overflowed
+    }
+
+    fn overflow_parse(&mut self) {
+        self.overflowed = true;
+        self.mode = Mode::Unknown;
+        self.raw = Vec::new();
+        self.sse_buf = Vec::new();
+        self.event_name = None;
+        self.data_lines = Vec::new();
+        self.data_bytes = 0;
+        self.input_tokens = None;
+        self.output_tokens = None;
+        self.cache_read_tokens = None;
+        self.complete = false;
+        self.incomplete_terminal = false;
+        self.saw_error = false;
+        self.json_ok = false;
     }
 
     fn finish_json(&mut self) {
@@ -146,9 +214,6 @@ impl UsageParser {
                     let has_error = value.get("error").is_some_and(|err| !err.is_null());
                     if is_error_type || has_error {
                         self.saw_error = true;
-                        if self.error_message.is_none() {
-                            self.error_message = extract_error_message(&value);
-                        }
                     }
                 }
                 Err(_) => {
@@ -160,23 +225,36 @@ impl UsageParser {
     }
 
     fn feed_sse(&mut self, chunk: &[u8]) {
-        self.sse_buf.extend_from_slice(chunk);
         let mut start = 0usize;
-        while let Some(pos) = self.sse_buf[start..].iter().position(|&b| b == b'\n') {
-            let end = start + pos;
-            let mut line = self.sse_buf[start..end].to_vec();
-            if line.last() == Some(&b'\r') {
-                line.pop();
+        while start < chunk.len() && !self.overflowed {
+            let newline = chunk[start..].iter().position(|&b| b == b'\n');
+            let (segment_end, had_newline) = match newline {
+                Some(pos) => (start + pos, true),
+                None => (chunk.len(), false),
+            };
+            let segment = &chunk[start..segment_end];
+            if self.sse_buf.len().saturating_add(segment.len()) > MAX_SSE_LINE_BYTES {
+                self.overflow_parse();
+                return;
             }
-            start = end + 1;
-            self.process_sse_line(&line);
-        }
-        if start > 0 {
-            self.sse_buf.drain(..start);
+            self.sse_buf.extend_from_slice(segment);
+            if had_newline {
+                let mut line = std::mem::take(&mut self.sse_buf);
+                if line.last() == Some(&b'\r') {
+                    line.pop();
+                }
+                self.process_sse_line(&line);
+                start = segment_end + 1;
+            } else {
+                break;
+            }
         }
     }
 
     fn process_sse_line(&mut self, line: &[u8]) {
+        if self.overflowed {
+            return;
+        }
         if line.is_empty() {
             self.dispatch_event();
             return;
@@ -195,6 +273,12 @@ impl UsageParser {
         }
         if let Some(rest) = text.strip_prefix("data:") {
             let value = rest.strip_prefix(' ').unwrap_or(rest);
+            let added = value.len() + usize::from(!self.data_lines.is_empty());
+            if self.data_bytes.saturating_add(added) > MAX_SSE_LINE_BYTES {
+                self.overflow_parse();
+                return;
+            }
+            self.data_bytes += added;
             self.data_lines.push(value.to_string());
         }
         // `id:`, `retry:`, and unknown fields are ignored.
@@ -202,6 +286,7 @@ impl UsageParser {
 
     fn dispatch_event(&mut self) {
         let event = self.event_name.take();
+        self.data_bytes = 0;
         if self.data_lines.is_empty() {
             return;
         }
@@ -233,9 +318,6 @@ impl UsageParser {
         let top_error = value.get("error").is_some_and(|err| !err.is_null());
         if kind == Some("error") || kind == Some("response.failed") || top_error {
             self.saw_error = true;
-            if self.error_message.is_none() {
-                self.error_message = extract_error_message(&value);
-            }
         }
 
         match kind {
@@ -341,24 +423,6 @@ impl UsageParser {
             self.cache_read_tokens = Some(n);
         }
     }
-}
-
-fn extract_error_message(value: &Value) -> Option<String> {
-    if let Some(err) = value.get("error") {
-        if let Some(s) = err.as_str() {
-            return Some(s.to_string());
-        }
-        if let Some(s) = err.get("message").and_then(Value::as_str) {
-            return Some(s.to_string());
-        }
-        if let Some(s) = err.get("type").and_then(Value::as_str) {
-            return Some(s.to_string());
-        }
-    }
-    value
-        .get("message")
-        .and_then(Value::as_str)
-        .map(str::to_string)
 }
 
 #[cfg(test)]
@@ -511,14 +575,14 @@ mod tests {
     fn stream_error_is_not_complete() {
         let sse = concat!(
             "event: error\n",
-            "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}\n\n",
+            "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy secret\"}}\n\n",
         );
         let mut p = UsageParser::new();
         p.feed(sse.as_bytes());
         p.finish();
         assert!(!p.is_complete());
         assert!(p.has_error());
-        assert_eq!(p.error_message(), Some("busy"));
+        assert_eq!(p.error_category(), Some("upstream_error"));
     }
 
     #[test]
@@ -526,6 +590,120 @@ mod tests {
         let mut p = UsageParser::new();
         p.feed(b"data: [DONE]");
         p.finish();
+        assert!(p.is_complete());
+    }
+
+    #[test]
+    fn json_error_envelope_is_error_not_complete() {
+        let mut p = UsageParser::new();
+        p.feed(br#"{"error":{"message":"provider secret detail","type":"server_error"}}"#);
+        p.finish();
+        assert!(p.has_error());
+        assert!(!p.is_complete());
+        assert_eq!(p.error_category(), Some("upstream_error"));
+    }
+
+    #[test]
+    fn oversized_sse_line_is_dropped_and_skips_parsing() {
+        let mut p = UsageParser::new();
+        let chunk = vec![b'a'; MAX_SSE_LINE_BYTES + 1];
+        p.feed(&chunk);
+        assert!(p.overflowed());
+        assert!(!p.is_complete());
+        assert_eq!(p.input_tokens(), None);
+        assert_eq!(p.output_tokens(), None);
+        assert_eq!(p.cache_read_tokens(), None);
+        assert!(p.sse_buf.is_empty());
+        assert!(p.raw.is_empty());
+
+        // Later valid events must be ignored after overflow.
+        p.feed(b"\ndata: {\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":3}}\n\ndata: [DONE]\n\n");
+        p.finish();
+        assert!(p.overflowed());
+        assert!(!p.is_complete());
+        assert_eq!(p.input_tokens(), None);
+        assert_eq!(p.output_tokens(), None);
+    }
+
+    #[test]
+    fn oversized_sse_line_split_across_chunks_overflows() {
+        let mut p = UsageParser::new();
+        let part = vec![b'b'; 256 * 1024];
+        for _ in 0..5 {
+            p.feed(&part);
+        }
+        assert!(p.overflowed());
+        assert!(p.sse_buf.is_empty());
+        assert!(!p.is_complete());
+    }
+
+    #[test]
+    fn oversized_multiline_sse_event_overflows() {
+        let mut p = UsageParser::new();
+        let line = format!("data: {}\n", "x".repeat(4096));
+        for _ in 0..300 {
+            p.feed(line.as_bytes());
+            if p.overflowed() {
+                break;
+            }
+        }
+        assert!(p.overflowed());
+        assert!(p.data_lines.is_empty());
+        assert!(!p.is_complete());
+    }
+
+    #[test]
+    fn oversized_json_body_is_discarded_and_usage_unknown() {
+        let mut p = UsageParser::new();
+        p.feed(b"{");
+        let chunk = vec![b' '; 1024 * 1024];
+        for _ in 0..9 {
+            p.feed(&chunk);
+            if p.overflowed() {
+                break;
+            }
+        }
+        assert!(p.overflowed());
+        assert!(p.raw.is_empty());
+        assert_eq!(p.input_tokens(), None);
+        assert_eq!(p.output_tokens(), None);
+        assert_eq!(p.cache_read_tokens(), None);
+        p.finish();
+        assert!(!p.is_complete());
+        assert!(!p.parse_failed());
+        assert_eq!(p.input_tokens(), None);
+    }
+
+    #[test]
+    fn unknown_whitespace_body_overflow_is_bounded() {
+        let mut p = UsageParser::new();
+        let chunk = vec![b' '; 1024 * 1024];
+        for _ in 0..9 {
+            p.feed(&chunk);
+            if p.overflowed() {
+                break;
+            }
+        }
+        assert!(p.overflowed());
+        assert!(p.raw.is_empty());
+        assert_eq!(p.input_tokens(), None);
+    }
+
+    #[test]
+    fn huge_chunk_with_many_small_sse_lines_still_parses() {
+        let mut sse = String::new();
+        for _ in 0..2000 {
+            sse.push_str(": comment line padded a little bit\n\n");
+        }
+        sse.push_str(
+            "data: {\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4}}\n\ndata: [DONE]\n\n",
+        );
+        let mut p = UsageParser::new();
+        p.feed(sse.as_bytes());
+        p.finish();
+        assert!(!p.overflowed());
+        assert_eq!(p.input_tokens(), Some(3));
+        assert_eq!(p.output_tokens(), Some(4));
         assert!(p.is_complete());
     }
 }
