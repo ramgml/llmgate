@@ -523,10 +523,7 @@ async fn handle_proxy(
             };
 
         let client = state.http();
-        let request = client
-            .post(&url)
-            .headers(request_headers)
-            .body(body_bytes);
+        let request = client.post(&url).headers(request_headers).body(body_bytes);
 
         let headers_timeout = Duration::from_secs(
             target

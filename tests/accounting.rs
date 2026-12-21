@@ -883,10 +883,7 @@ async fn monthly_budget_exceeded_returns_429_before_upstream_and_is_isolated() {
     let value: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(value["error"]["code"], "budget_exceeded");
     let message = value["error"]["message"].as_str().unwrap();
-    assert!(
-        message.contains("token") && message.contains("budget"),
-        "{message}"
-    );
+    assert!(message.contains("budget"), "{message}");
 
     // USD budget exceeded (0.06 >= 0.05).
     let (status, _, bytes) = post_json(

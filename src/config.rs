@@ -339,7 +339,10 @@ impl Config {
         for (name, value) in [
             ("max_response_secs", self.limits.max_response_secs),
             ("connect_timeout_secs", self.limits.connect_timeout_secs),
-            ("upstream_idle_timeout_secs", self.limits.upstream_idle_timeout_secs),
+            (
+                "upstream_idle_timeout_secs",
+                self.limits.upstream_idle_timeout_secs,
+            ),
             ("provider_timeout_secs", self.limits.provider_timeout_secs),
         ] {
             if value == 0 || value > MAX_TIMEOUT_SECS {
@@ -364,7 +367,10 @@ impl Config {
                 bail!("provider '{}' base_url must not contain userinfo", p.id);
             }
             if url.query().is_some() || url.fragment().is_some() {
-                bail!("provider '{}' base_url must not contain query or fragment", p.id);
+                bail!(
+                    "provider '{}' base_url must not contain query or fragment",
+                    p.id
+                );
             }
             if url.path().contains("..") {
                 bail!("provider '{}' base_url path must not contain '..'", p.id);
@@ -383,7 +389,10 @@ impl Config {
                 if let Some(v) = value
                     && (v == 0 || v > MAX_TIMEOUT_SECS)
                 {
-                    bail!("provider '{}' {name} must be in 1..={MAX_TIMEOUT_SECS}", p.id);
+                    bail!(
+                        "provider '{}' {name} must be in 1..={MAX_TIMEOUT_SECS}",
+                        p.id
+                    );
                 }
             }
             validate_provider_headers(p)?;

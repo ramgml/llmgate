@@ -48,11 +48,12 @@ Shared interfaces (do not change signatures without telling the lead):
 ## Request flow (`/v1/chat/completions`, `/v1/responses`, `/v1/messages`)
 
 1. Check `Content-Length`/body size against `limits.max_request_bytes`.
-2. Parse JSON body as `serde_json::Value` (object). Require top-level string `model`.
+2. `auth::authenticate` -> `TokenCtx` (401 on failure; before JSON parsing so
+   unauthenticated callers cannot make the gateway parse large bodies).
+   - For `/v1/messages`, accept `x-api-key` too.
+3. Parse JSON body as `serde_json::Value` (object). Require top-level string `model`.
    Rewrite ONLY `model`: keep all other fields/unknown fields untouched.
    Do not forward the original `Content-Length`; recompute.
-3. `auth::authenticate` -> `TokenCtx` (401 on failure).
-   - For `/v1/messages`, accept `x-api-key` too.
 4. `config.normalize_model(requested)` (strips optional `litellm/` prefix) and
    `config.resolve_route(normalized)` -> `RouteResolution` (404/400 with OpenAI-style error if unknown).
 5. Authorization: `token.allows_route(route.route.id)` must be true for every route
