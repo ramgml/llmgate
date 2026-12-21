@@ -79,6 +79,20 @@ struct UsageRow {
     error: Option<String>,
 }
 
+fn cleanup_db_files(path: &std::path::Path) {
+    for suffix in ["", "-wal", "-shm"] {
+        let mut p = path.as_os_str().to_os_string();
+        p.push(suffix);
+        let _ = std::fs::remove_file(std::path::PathBuf::from(p));
+    }
+}
+
+impl Drop for TestApp {
+    fn drop(&mut self) {
+        cleanup_db_files(&self.db_path);
+    }
+}
+
 struct TestApp {
     base: String,
     db: Db,

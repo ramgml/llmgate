@@ -65,6 +65,20 @@ struct Row {
     finalized: i64,
 }
 
+fn cleanup_db_files(path: &std::path::Path) {
+    for suffix in ["", "-wal", "-shm"] {
+        let mut p = path.as_os_str().to_os_string();
+        p.push(suffix);
+        let _ = std::fs::remove_file(std::path::PathBuf::from(p));
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        cleanup_db_files(&self.db_path);
+    }
+}
+
 struct App {
     base: String,
     db_path: PathBuf,

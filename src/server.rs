@@ -203,7 +203,19 @@ routes:
     #[tokio::test]
     async fn reload_swaps_client_only_when_connect_timeout_changes() {
         let old_cfg = Config::parse_with_env(&minimal_yaml(5), |_| None).unwrap();
-        let db = Db::open(&temp_db_path()).await.unwrap();
+        let db_path = temp_db_path();
+        let db = Db::open(&db_path).await.unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                for suffix in ["", "-wal", "-shm"] {
+                    let mut p = self.0.as_os_str().to_os_string();
+                    p.push(suffix);
+                    let _ = std::fs::remove_file(PathBuf::from(p));
+                }
+            }
+        }
+        let _cleanup = Cleanup(db_path);
         let limits = Arc::new(LimitTracker::new(&old_cfg.limits));
         let http = build_client(old_cfg.limits.connect_timeout_secs).unwrap();
         let state = AppState::new(old_cfg, db, limits, http);

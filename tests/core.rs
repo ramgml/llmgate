@@ -110,9 +110,44 @@ fn temp_db_path() -> PathBuf {
     ))
 }
 
+fn cleanup_db_files(path: &std::path::Path) {
+    for suffix in ["", "-wal", "-shm"] {
+        let mut p = path.as_os_str().to_os_string();
+        p.push(suffix);
+        let _ = std::fs::remove_file(std::path::PathBuf::from(p));
+    }
+}
+
+struct DbGuard(PathBuf);
+
+impl Drop for DbGuard {
+    fn drop(&mut self) {
+        cleanup_db_files(&self.0);
+    }
+}
+
 struct TestApp {
     base: String,
     db_path: PathBuf,
+    _guard: Arc<DbGuard>,
+}
+
+struct BaseUrl {
+    base: String,
+    _guard: Arc<DbGuard>,
+}
+
+impl std::ops::Deref for BaseUrl {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.base
+    }
+}
+
+impl std::fmt::Display for BaseUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.base)
+    }
 }
 
 async fn spawn_app_full(yaml: &str) -> TestApp {
@@ -142,14 +177,20 @@ async fn spawn_app_full(yaml: &str) -> TestApp {
     tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
     });
+    let guard = Arc::new(DbGuard(db_path.clone()));
     TestApp {
         base: format!("http://{addr}"),
         db_path,
+        _guard: guard,
     }
 }
 
-async fn spawn_app(yaml: &str) -> String {
-    spawn_app_full(yaml).await.base
+async fn spawn_app(yaml: &str) -> BaseUrl {
+    let full = spawn_app_full(yaml).await;
+    BaseUrl {
+        base: full.base.clone(),
+        _guard: full._guard.clone(),
+    }
 }
 
 #[derive(Debug, Clone)]
