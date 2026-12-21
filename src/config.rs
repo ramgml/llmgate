@@ -372,7 +372,7 @@ impl Config {
                     p.id
                 );
             }
-            if url.path().contains("..") {
+            if p.base_url.contains("..") || url.path().contains("..") {
                 bail!("provider '{}' base_url path must not contain '..'", p.id);
             }
             if p.auth != AuthScheme::None && p.api_key.as_deref().unwrap_or("").is_empty() {
