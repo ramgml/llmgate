@@ -1,0 +1,135 @@
+# llmgate example configuration (mirrors the current LiteLLM setup on hermes-orenda).
+# Secrets use `env:VAR` references; client tokens can be literal/env (hashed on load)
+# or `token_sha256` (64 hex chars, use `llmgate hash-token`).
+version: 1
+listen: "127.0.0.1:4010"
+database: "/var/lib/llmgate/usage.sqlite"
+
+limits:
+  max_request_bytes: 33554432        # 32 MiB (multimodal/base64)
+  max_response_secs: 600
+  connect_timeout_secs: 10
+  upstream_idle_timeout_secs: 120
+  provider_timeout_secs: 300
+  global_max_concurrent: 64
+
+compat:
+  strip_litellm_prefix: true         # accept litellm/<model> like <model>
+
+providers:
+  - id: opencode-go
+    base_url: "https://opencode.ai/inference/go/openai/v1"
+    api_key: "env:OPENCODE_API_KEY"
+    auth: bearer
+    headers:
+      x-opencode-session: "llmgate-proxy"
+      User-Agent: "llmgate/0.1"
+    timeout_secs: 300
+    idle_timeout_secs: 120
+
+  - id: openrouter
+    base_url: "https://openrouter.ai/api/v1"
+    api_key: "env:OPENROUTER_API_KEY"
+    auth: bearer
+    timeout_secs: 300
+    idle_timeout_secs: 120
+
+  - id: deepseek
+    base_url: "https://api.deepseek.com/beta"
+    api_key: "env:DEEPSEEK_API_KEY"
+    auth: bearer
+    timeout_secs: 300
+    idle_timeout_secs: 120
+
+routes:
+  # OpenCode Go subscription (go/*)
+  - id: opencode-go-deepseek
+    match: "go/deepseek-v4.1-flash"
+    provider: opencode-go
+    upstream_model: "deepseek-v4.1-flash"
+    fallbacks: [deepseek-direct]
+    display_name: "DeepSeek V4.1 Flash 1214 (Go)"
+    context_window: 1000000
+    max_output_tokens: 384000
+    input_modalities: [text, image]
+    costs:
+      input: 0.15
+      output: 0.60
+      cache_read: 0.003
+
+  - id: opencode-go-muse
+    match: "go/muse-ember-1.1"
+    provider: opencode-go
+    upstream_model: "muse-ember-1.1"
+    display_name: "Muse Ember 1.1 (Go)"
+    context_window: 1048576
+    max_output_tokens: 270000
+    input_modalities: [text, image]
+    costs:
+      input: 0.07
+      output: 0.35
+      cache_read: 0.002
+
+  - id: opencode-go-any
+    match: "go/*"
+    provider: opencode-go
+
+  # OpenRouter (wildcard + explicit metadata route that wins by exact match)
+  - id: openrouter-gemini-4-hydrogen
+    match: "openrouter/google/gemini-4-hydrogen"
+    provider: openrouter
+    upstream_model: "google/gemini-4-hydrogen"
+    display_name: "Gemini 4 Hydrogen (video via OpenRouter)"
+    context_window: 1048576
+    max_output_tokens: 65536
+    input_modalities: [text, image, audio, video, file]
+    costs:
+      input: 1.50
+      output: 7.50
+      cache_read: 0.075
+
+  - id: or-auto
+    match: "or-auto"
+    provider: openrouter
+    upstream_model: "auto"
+    display_name: "OpenRouter Auto"
+    context_window: 1000000
+    max_output_tokens: 65536
+    input_modalities: [text, image]
+
+  - id: openrouter-any
+    match: "openrouter/*"
+    provider: openrouter
+
+  # Direct DeepSeek API (fallback for go/deepseek-v4.1-flash and explicit fallback route)
+  - id: deepseek-direct
+    match: "deepseek-flash"
+    provider: deepseek
+    upstream_model: "deepseek-flash"
+    display_name: "DeepSeek V4.1 Flash (direct)"
+    context_window: 1048576
+    max_output_tokens: 131072
+    input_modalities: [text, image]
+    costs:
+      input: 0.30
+      output: 1.20
+      cache_read: 0.0
+
+tokens:
+  - id: pi
+    name: "pi / Orca workers"
+    token: "env:LLMGATE_TOKEN_PI"
+    allowed_routes: ["opencode-go-*", "openrouter-*", "or-auto", "deepseek-direct"]
+    rpm: 120
+    max_concurrent: 8
+    monthly_token_budget: null
+    monthly_usd_budget: null
+
+  - id: opencode
+    name: "opencode"
+    token: "env:LLMGATE_TOKEN_OPENCODE"
+    allowed_routes: ["opencode-go-*", "openrouter-*", "or-auto", "deepseek-direct"]
+    rpm: 120
+    max_concurrent: 8
+    monthly_token_budget: null
+    monthly_usd_budget: null

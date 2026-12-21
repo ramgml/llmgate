@@ -1,0 +1,27 @@
+[Unit]
+Description=llmgate — lightweight LLM proxy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=llmgate
+Group=llmgate
+WorkingDirectory=/opt/llmgate
+EnvironmentFile=/opt/llmgate/env
+ExecStart=/opt/llmgate/llmgate serve --config /opt/llmgate/config.yaml
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/llmgate
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target
