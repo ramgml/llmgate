@@ -169,7 +169,13 @@ fn aggregate_usage(
         return Ok(Vec::new());
     }
 
-    let mut stmt = conn.prepare(
+    let has_finalized = has_column(conn, "usage", "finalized")?;
+    let finalized_filter = if has_finalized {
+        " AND finalized = 1"
+    } else {
+        ""
+    };
+    let sql = format!(
         "SELECT token_id,
                 requested_model,
                 COUNT(*) AS requests,
@@ -181,10 +187,11 @@ fn aggregate_usage(
                     AS errors_incomplete
          FROM usage
          WHERE started_at >= ?1 AND started_at < ?2
-           AND (?3 IS NULL OR token_id = ?3)
+           AND (?3 IS NULL OR token_id = ?3){finalized_filter}
          GROUP BY token_id, requested_model
-         ORDER BY token_id ASC, requested_model ASC",
-    )?;
+         ORDER BY token_id ASC, requested_model ASC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
     let rows = stmt
         .query_map(params![start_ms, end_ms, token], |row| {
             Ok(UsageRow {
@@ -200,6 +207,18 @@ fn aggregate_usage(
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
+}
+
+fn has_column(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn print_usage_table(month_label: &str, token: Option<&str>, rows: &[UsageRow]) {
@@ -330,7 +349,10 @@ mod tests {
                 cache_read_tokens INTEGER,
                 cost_usd REAL,
                 duration_ms INTEGER,
-                error TEXT
+                error TEXT,
+                reserved_tokens INTEGER NOT NULL DEFAULT 0,
+                reserved_usd REAL NOT NULL DEFAULT 0.0,
+                finalized INTEGER NOT NULL DEFAULT 1
             );",
         )
         .expect("create schema");
@@ -348,12 +370,26 @@ mod tests {
         cache: Option<i64>,
         cost: Option<f64>,
     ) {
+        let finalized: i64 = i64::from(outcome != "in_progress");
+        let reserved_tokens: i64 = if finalized == 0 { 500 } else { 0 };
+        let reserved_usd: f64 = if finalized == 0 { 5.0 } else { 0.0 };
         conn.execute(
             "INSERT INTO usage (started_at, token_id, requested_model, endpoint, outcome,
-                                input_tokens, output_tokens, cache_read_tokens, cost_usd)
-             VALUES (?1, ?2, ?3, '/v1/chat/completions', ?4, ?5, ?6, ?7, ?8)",
+                                input_tokens, output_tokens, cache_read_tokens, cost_usd,
+                                reserved_tokens, reserved_usd, finalized)
+             VALUES (?1, ?2, ?3, '/v1/chat/completions', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
-                started_at, token_id, model, outcome, input, output, cache, cost
+                started_at,
+                token_id,
+                model,
+                outcome,
+                input,
+                output,
+                cache,
+                cost,
+                reserved_tokens,
+                reserved_usd,
+                finalized
             ],
         )
         .expect("insert usage row");
@@ -475,6 +511,18 @@ mod tests {
             None,
             None,
         );
+        // In-progress (finalized = 0) rows and their reservations are excluded.
+        insert_row(
+            &conn,
+            mid + 5,
+            "alice",
+            "model-a",
+            "in_progress",
+            Some(1000),
+            Some(1000),
+            Some(1000),
+            Some(10.0),
+        );
         // Outside the requested month.
         insert_row(
             &conn,
@@ -553,5 +601,48 @@ mod tests {
                 .is_empty()
         );
         assert!(!missing.exists());
+    }
+
+    #[test]
+    fn aggregates_legacy_schema_without_finalized_column() {
+        let tmp = TempDir::new("legacy");
+        let db_path = tmp.file();
+        let conn = Connection::open(&db_path).expect("open test db");
+        conn.execute_batch(
+            "CREATE TABLE usage (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                started_at INTEGER NOT NULL,
+                finished_at INTEGER,
+                token_id TEXT NOT NULL,
+                route_id TEXT,
+                requested_model TEXT NOT NULL,
+                upstream_model TEXT,
+                provider TEXT,
+                endpoint TEXT NOT NULL,
+                status INTEGER,
+                stream INTEGER NOT NULL DEFAULT 0,
+                outcome TEXT NOT NULL,
+                input_tokens INTEGER,
+                output_tokens INTEGER,
+                cache_read_tokens INTEGER,
+                cost_usd REAL,
+                duration_ms INTEGER,
+                error TEXT
+            );",
+        )
+        .expect("create legacy schema");
+        let (start, end) = month_bounds(2026, 5).unwrap();
+        conn.execute(
+            "INSERT INTO usage (started_at, token_id, requested_model, endpoint, outcome,
+                                input_tokens, output_tokens, cost_usd)
+             VALUES (?1, 'alice', 'model-a', '/v1/chat/completions', 'ok', 10, 5, 0.01)",
+            params![start + 1],
+        )
+        .expect("insert legacy row");
+        let rows = aggregate_usage(&conn, start, end, None).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].requests, 1);
+        assert_eq!(rows[0].input_tokens, 10);
+        assert_eq!(rows[0].output_tokens, 5);
     }
 }
