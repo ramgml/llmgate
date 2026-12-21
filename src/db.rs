@@ -213,17 +213,23 @@ impl Db {
         })
     }
 
-    /// Cheap database readiness check (`SELECT 1` via the read connection).
-    /// Returns `false` on any SQLite error or timeout.
+    /// Cheap database readiness check (reads the `usage` table via the read
+    /// connection so a corrupt/unavailable database file is detected). Returns
+    /// `false` on any SQLite error or timeout.
     pub async fn health(&self) -> bool {
         let conn = Arc::clone(&self.read_conn);
-        let query = tokio::task::spawn_blocking(move || -> rusqlite::Result<i64> {
+        let query = tokio::task::spawn_blocking(move || -> rusqlite::Result<bool> {
             let conn = conn.lock().unwrap_or_else(|e| e.into_inner());
-            conn.query_row("SELECT 1", [], |row| row.get(0))
+            match conn.query_row("SELECT 1 FROM usage LIMIT 1", [], |row| {
+                row.get::<_, i64>(0)
+            }) {
+                Ok(_) | Err(rusqlite::Error::QueryReturnedNoRows) => Ok(true),
+                Err(err) => Err(err),
+            }
         });
         matches!(
             tokio::time::timeout(HEALTH_TIMEOUT, query).await,
-            Ok(Ok(Ok(1)))
+            Ok(Ok(Ok(true)))
         )
     }
 
@@ -424,7 +430,38 @@ fn writer_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteMsg>) {
             }
             WriteMsg::Admit { req, ack } => match admit_in_tx(&mut conn, &req) {
                 Ok(Ok(row_id)) => {
-                    let _ = ack.send(Ok(row_id));
+                    if ack.send(Ok(row_id)).is_err() {
+                        // The requester was cancelled (or timed out) before it
+                        // received the row id. Finalize the admitted row so it
+                        // does not stay `in_progress` with a live reservation.
+                        let finished = Utc::now().timestamp_millis();
+                        let upd = UsageFinalize {
+                            finished_at_ms: finished,
+                            route_id: req.rec.route_id.clone(),
+                            upstream_model: req.rec.upstream_model.clone(),
+                            provider: req.rec.provider.clone(),
+                            status: None,
+                            outcome: "incomplete".to_string(),
+                            input_tokens: None,
+                            output_tokens: None,
+                            cache_read_tokens: None,
+                            cost_usd: None,
+                            duration_ms: Some((finished - req.rec.started_at_ms).max(0)),
+                            error: Some("client_disconnect".to_string()),
+                        };
+                        if let Err(err) = finalize_row(&conn, row_id, &upd) {
+                            tracing::error!(
+                                error = %err,
+                                row_id,
+                                "failed to finalize cancelled admission row"
+                            );
+                        } else {
+                            tracing::warn!(
+                                row_id,
+                                "admission requester cancelled; finalized row as client_disconnect"
+                            );
+                        }
+                    }
                 }
                 Ok(Err(budget)) => {
                     tracing::warn!(

@@ -85,6 +85,7 @@ fn write_config(path: &Path, content: &str) {
 fn config_yaml(
     listen_port: u16,
     db_path: &Path,
+    connect_timeout_secs: u64,
     route_id: &str,
     match_model: &str,
     upstream_model: &str,
@@ -97,7 +98,7 @@ database: "{}"
 limits:
   max_request_bytes: 1048576
   max_response_secs: 30
-  connect_timeout_secs: 1
+  connect_timeout_secs: {connect_timeout_secs}
   upstream_idle_timeout_secs: 5
   provider_timeout_secs: 5
   global_max_concurrent: 8
@@ -173,7 +174,7 @@ async fn serve_binary_health_models_and_sighup_reload() {
 
     write_config(
         &config_path,
-        &config_yaml(port, &db_path, "r1", "model-one", "upstream-one"),
+        &config_yaml(port, &db_path, 1, "r1", "model-one", "upstream-one"),
     );
 
     let log_stdout = std::fs::File::create(&log_path).expect("create log");
@@ -256,7 +257,7 @@ async fn serve_binary_health_models_and_sighup_reload() {
     // Valid config on SIGHUP: routes swapped.
     write_config(
         &config_path,
-        &config_yaml(port, &db_path, "r2", "model-two", "upstream-two"),
+        &config_yaml(port, &db_path, 1, "r2", "model-two", "upstream-two"),
     );
     let status = Command::new("kill")
         .arg("-HUP")
@@ -278,6 +279,33 @@ async fn serve_binary_health_models_and_sighup_reload() {
         ids,
         vec!["model-two"],
         "new routes active after valid reload"
+    );
+
+    // Changing connect_timeout_secs rebuilds the upstream HTTP client.
+    write_config(
+        &config_path,
+        &config_yaml(port, &db_path, 2, "r2", "model-two", "upstream-two"),
+    );
+    let status = Command::new("kill")
+        .arg("-HUP")
+        .arg(guard.pid().to_string())
+        .status()
+        .expect("send SIGHUP");
+    assert!(status.success());
+    let logs = wait_log_contains(
+        &log_path,
+        "rebuilt upstream HTTP client after connect timeout change",
+        Duration::from_secs(5),
+    );
+    assert!(
+        logs.contains("rebuilt upstream HTTP client after connect timeout change"),
+        "client rebuild log missing:\n{logs}"
+    );
+    let ids = wait_models(&base, &client, &["model-two"]).await;
+    assert_eq!(
+        ids,
+        vec!["model-two"],
+        "routes remain active after client rebuild"
     );
 
     guard.stop();

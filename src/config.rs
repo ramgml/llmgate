@@ -358,6 +358,9 @@ impl Config {
             if !provider_ids.insert(p.id.as_str()) {
                 bail!("duplicate provider id '{}'", p.id);
             }
+            if p.base_url.contains("..") {
+                bail!("provider '{}' base_url must not contain '..'", p.id);
+            }
             let url = reqwest::Url::parse(&p.base_url)
                 .with_context(|| format!("provider '{}' has invalid base_url", p.id))?;
             if url.scheme() != "http" && url.scheme() != "https" {
@@ -628,6 +631,16 @@ fn validate_provider_headers(p: &ProviderConfig) -> Result<()> {
 
     let mut has_session = false;
     for (name, value) in &p.headers {
+        if http::HeaderName::from_bytes(name.as_bytes()).is_err() {
+            bail!("provider '{}' has invalid header name '{}'", p.id, name);
+        }
+        if http::HeaderValue::from_str(value).is_err() {
+            bail!(
+                "provider '{}' has invalid value for header '{}'",
+                p.id,
+                name
+            );
+        }
         let lower = name.to_ascii_lowercase();
         if FORBIDDEN_HEADERS.contains(&lower.as_str()) || lower.starts_with("proxy-") {
             bail!(
